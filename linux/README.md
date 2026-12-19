@@ -370,6 +370,66 @@ slack, 91 seconds; a live capture backlog beyond that fails the call closed rath
 question, and live mode then returns to listening.
 Startup needs the configured VM to be reachable.
 
+### Voice calls from another program
+
+`voice-call` reads the pairing, so on an installed device it needs root. A
+program that runs as another account, such as a kiosk's own screen, can ask
+the service to hold the call instead. It needs no credentials, only access to
+the service's socket (root and the command account's group).
+
+This is off by default, because it lets everything that can reach the socket
+open the microphone, including the commands your Muse runs. Turn it on in the
+service's environment and restart it:
+
+```sh
+sudo mkdir -p /etc/systemd/system/musegadget.service.d
+printf '[Service]\nEnvironment=MUSEGADGET_LOCAL_VOICE=1\n' |
+  sudo tee /etc/systemd/system/musegadget.service.d/local-voice.conf
+sudo systemctl daemon-reload && sudo systemctl restart musegadget
+```
+
+The call needs the `voice` extra in the service's own environment and uses
+the default microphone and speaker of the service's account.
+
+Send one JSON line to `/run/musegadget/musegadget.sock` and read JSON lines
+back:
+
+```json
+{"op": "voice_call", "idle_timeout": 30}
+```
+
+```json
+{"type": "ready"}
+{"type": "voice_event", "event": {"event": "connected"}}
+{"type": "voice_event", "event": {"event": "ended", "reason": "idle_timeout", "listening": false}}
+{"type": "ended", "exit_code": 0}
+```
+
+- The call goes to the Muse the service is connected to. A request can't
+  name another one.
+- The request may set `full_duplex`, `mic_threshold`, `idle_timeout`,
+  `overall_timeout`, `thread_id`, `wake_word`, `wake_sensitivity` and
+  `wake_timeout`, which mean what the command's options mean. Anything else
+  is refused: a request never chooses a file, a player or a wake-word model.
+- To hang up, close the connection, or send any further byte and keep
+  reading: the call's last events and `ended` still arrive.
+- One call at a time. A second request gets
+  `{"type": "error", "error": "a voice call is already running"}`.
+- `exit_code` is the `voice-call` command's: 0 when the call ended, 130
+  when it was hung up, anything else when it failed.
+
+The events are those of `voice-call --events`, which prints them instead of
+its usual lines, for any program that runs the command itself:
+
+| `event` | Means | Other fields |
+|---|---|---|
+| `listening` | waiting for the wake word | |
+| `wake_word` | heard it; a call is starting | |
+| `connected` | the connection for this call is up | |
+| `ended` | the call ended | `reason`, and `listening`: true when the command goes back to waiting for the wake word |
+| `stopped` | the command was told to stop | |
+| `failed` | no call, or it broke | `reason`: `not_paired`, `wake_word_unavailable` or `error`; with `error`, `error_type` names the exception's class |
+
 ### Lifecycle diagnostics
 
 Operation-level server errors after readiness are advisory; they increment

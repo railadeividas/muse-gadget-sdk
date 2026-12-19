@@ -249,6 +249,7 @@ class LinkSession:
         register_device: bool = True,
         owner_guard: Callable[[], bool] | None = None,
     ) -> None:
+        self.vm_id = vm_id   # the id this session names its VM with
         self._url = noise_url(noise_host, vm_id, app_id)
         self._register_device = register_device
         # Whether the pairing this session runs with is still the saved one (Service, voice-call): asked under the send

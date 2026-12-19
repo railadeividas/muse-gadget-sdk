@@ -416,6 +416,26 @@ never has a command's parameters, output or error message.
   Video calls keep their idle timer and pace the queued backlog as voice does. See
   `wakeword/README.md` and `../skills/gadget-linux-wakeword/SKILL.md` for setup.
   Hardware-free tests use synthetic detectors and tones, never recordings.
+- `voice-call --events` prints the call's steps as JSON lines on standard
+  output instead of its usual lines (`listening`, `wake_word`, `connected`,
+  `ended`, `stopped`, `failed`; `README.md` has the fields), each flushed,
+  for a program that runs the command. An event carries only words this
+  command chose: a failure is its exception's class, never its text. It is
+  refused with `--mic-stats` and the video options, whose output is text.
+- The local socket's `{"op": "voice_call"}` (`Service._local_voice_call`)
+  holds a call for a client with no credentials: the service starts
+  `voice-call --live --events` as its own child (`reaper.ReapingPopen`, so
+  the exit status is exact as PID 1 too) and passes the events on. It is off
+  unless `MUSEGADGET_LOCAL_VOICE=1` is in the service's environment, since
+  every program that reaches the socket could then open the microphone. The
+  request never names the VM (the service's own, `LinkSession.vm_id`) and
+  may choose only the options in `service.voice_call_arguments`; never add
+  one that makes the command run, read or write something (a wake model, a
+  WAV file, a video output or player), because the command runs as the
+  service. One call at a time. The client's disconnect, any further byte
+  from it, or the service stopping hangs up with one SIGINT, so the command
+  ends the call with Muse; one still there `VOICE_STOP_S` later is killed.
+  `tests/test_local_voice.py` runs it against a stand-in command.
 - Tests use self-authored tones/zeros and synthetic identities only. Never put
   real recordings, credentials, internal documents or captured events here.
   `test_streaming.py`, `test_voice_call.py` and `test_voice_cli.py` exercise real

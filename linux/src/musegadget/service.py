@@ -36,6 +36,8 @@ import random
 import re
 import signal
 import socket
+import subprocess
+import sys
 import threading
 import time
 from dataclasses import dataclass, field
@@ -68,6 +70,18 @@ CLEANUP_S = 2.0
 MAX_HELD_EVENTS = 64
 MAX_HELD_TEXT_BYTES = 64 * 1024
 _SESSION_ID_RE = re.compile(r"[A-Za-z0-9-]{1,64}")
+# A local client's voice call (Service._local_voice_call). A call that was hung up, or whose output ended, has this
+# long to end the call with Muse and exit; then it is killed.
+VOICE_STOP_S = 5.0
+VOICE_MAX_TIMEOUT_S = 24 * 3600   # the longest timeout a local request may ask a call for
+MAX_VOICE_EVENT = 1024   # bytes in one line of `voice-call --events`
+_VOICE_OPTIONS = frozenset((
+    "full_duplex", "mic_threshold", "idle_timeout", "overall_timeout", "thread_id", "wake_word", "wake_sensitivity",
+    "wake_timeout",
+))
+_VOICE_EVENTS = frozenset(("listening", "wake_word", "connected", "ended", "stopped", "failed"))
+_VOICE_EVENT_FIELDS = ("reason", "listening", "error_type")
+_THREAD_ID_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.:-]{0,127}")
 # How often a session checks that its pairing is still the one saved (a local unpair or pairing changes it).
 OWNER_POLL_S = 1.0
 # Device access tokens live about 4 hours; rotate at 3.
@@ -226,6 +240,92 @@ class Backoff:
         self.floor = 0.0
 
 
+def voice_call_arguments(request: dict, vm_id: str) -> list[str]:
+    """The ``voice-call`` arguments of a local ``voice_call`` request.
+
+    A request chooses how the call listens and when it gives up. It never chooses what the command runs, reads or
+    writes (no wake model, WAV file, video output or app id), and never the VM: the call goes to ``vm_id``, the one
+    the service is connected to. Every value goes as ``--option=value``, so none is ever read as another option.
+    Raises ValueError naming the option that is wrong.
+    """
+    unknown = sorted(set(request) - _VOICE_OPTIONS - {"op"})
+    if unknown:
+        raise ValueError(f"voice_call has no option {unknown[0]!r}")
+    arguments = ["voice-call", "--live", "--events", f"--vm-id={vm_id}"]
+    for name in ("full_duplex", "wake_word"):
+        value = request.get(name, False)
+        if not isinstance(value, bool):
+            raise ValueError(f"{name} must be true or false")
+        if value:
+            arguments.append("--" + name.replace("_", "-"))
+    threshold = request.get("mic_threshold", 0)
+    if isinstance(threshold, bool) or not isinstance(threshold, int) or not 0 <= threshold <= 32767:
+        raise ValueError("mic_threshold must be a whole number from 0 to 32767")
+    if threshold:
+        arguments.append(f"--mic-threshold={threshold}")
+    for name in ("idle_timeout", "overall_timeout", "wake_timeout"):
+        value = request.get(name)
+        if value is None:
+            continue
+        # Not NaN or infinity either: neither is within the range.
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 < value <= VOICE_MAX_TIMEOUT_S:
+            raise ValueError(f"{name} must be seconds above 0, at most {VOICE_MAX_TIMEOUT_S}")
+        arguments.append(f"--{name.replace('_', '-')}={value}")
+    sensitivity = request.get("wake_sensitivity", "default")
+    if not isinstance(sensitivity, str) or sensitivity not in ("low", "default", "high"):
+        raise ValueError("wake_sensitivity must be low, default or high")
+    if sensitivity != "default":
+        arguments.append(f"--wake-sensitivity={sensitivity}")
+    if not request.get("wake_word", False) and (sensitivity != "default" or request.get("wake_timeout") is not None):
+        raise ValueError("wake_sensitivity and wake_timeout need wake_word")
+    thread_id = request.get("thread_id")
+    if thread_id is not None:
+        if not (isinstance(thread_id, str) and _THREAD_ID_RE.fullmatch(thread_id)):
+            raise ValueError("thread_id must be letters, digits, dots, colons, dashes and underscores")
+        arguments.append(f"--thread-id={thread_id}")
+    return arguments
+
+
+def voice_event(line: bytes) -> dict | None:
+    """One line of ``voice-call --events`` as the event a local client gets, or None for any other line. Only the
+    fields the command defines go on, and only as words and flags."""
+    try:
+        event = json.loads(line)
+    except ValueError:
+        return None
+    if not isinstance(event, dict) or not isinstance(event.get("event"), str) or event["event"] not in _VOICE_EVENTS:
+        return None
+    fields = {name: event[name] for name in _VOICE_EVENT_FIELDS if isinstance(event.get(name), (str, bool))}
+    return {"event": event["event"], **fields}
+
+
+class _VoiceCommand:
+    """The ``voice-call`` command one local client's call runs in."""
+
+    def __init__(self, process: subprocess.Popen) -> None:
+        self.process = process
+        self._hung_up = False
+
+    async def end(self, hang_up: bool) -> int:
+        """The command's exit status. ``hang_up`` asks it to stop first (SIGINT, once: a second one would cut short
+        its end-call to Muse). A command still there VOICE_STOP_S later is killed."""
+        if hang_up and not self._hung_up:
+            self._hung_up = True
+            self._send(signal.SIGINT)
+        try:
+            return await asyncio.to_thread(self.process.wait, VOICE_STOP_S)
+        except subprocess.TimeoutExpired:
+            log.warning("the voice call did not end in %g s; killing it", VOICE_STOP_S)
+        self._send(signal.SIGKILL)
+        return await asyncio.to_thread(self.process.wait)
+
+    def _send(self, signum: int) -> None:
+        try:
+            self.process.send_signal(signum)
+        except ProcessLookupError:
+            pass
+
+
 @dataclass
 class Service:
     identity: Identity
@@ -256,6 +356,7 @@ class Service:
     # One waiting request at a time per chat: Muse's replies don't name the
     # message they answer, so two waits on one chat would take each other's.
     _reply_waits: dict[str, tuple[asyncio.Lock, int]] = field(default_factory=dict, init=False, repr=False)
+    _voice_call: bool = field(default=False, init=False, repr=False)   # a local client's voice call is running
 
     def __post_init__(self) -> None:
         check_model(self.model_id, self.model_name, self.guide)
@@ -653,6 +754,12 @@ class Service:
         ``{"op": "muse_name"}`` gets ``{"ok": true, "muse_name": "..."}``: the
         name the user gave their Muse, read once per connection, or null
         until it is known.
+
+        ``{"op": "voice_call"}`` starts a live voice call with the Muse the
+        service is connected to, on this device's microphone and speaker,
+        and holds it for as long as the client stays connected
+        (``_local_voice_call``). Off unless ``MUSEGADGET_LOCAL_VOICE=1`` is
+        in the service's environment.
         """
         path.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
         if path.exists():
@@ -678,6 +785,9 @@ class Service:
                 request = json.loads(line)
                 if isinstance(request, dict) and request.get("op") == "subscribe_chat":
                     await self._local_subscribe(request, reader, writer)
+                    return
+                if isinstance(request, dict) and request.get("op") == "voice_call":
+                    await self._local_voice_call(request, reader, writer)
                     return
                 if isinstance(request, dict) and request.get("op") == "muse_name":
                     reply = self._local_muse_name()
@@ -770,6 +880,111 @@ class Service:
             pending = [task for task in tasks + closing if not task.done()]
             if pending:
                 await asyncio.wait(pending, timeout=CLEANUP_S)
+
+    def _start_voice_call(self, arguments: list[str]) -> subprocess.Popen:
+        """Start ``musegadget voice-call`` as the service's own child: the same program and state directory, so it
+        uses the pairing the service runs with and no credential leaves the service's account. Its events come on
+        standard output; what it logs goes where the service's own log goes."""
+        return reaper.ReapingPopen([sys.executable, "-m", "musegadget", *arguments],
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
+
+    async def _local_voice_call(self, request, reader, writer) -> None:
+        """Hold one live voice call for a local client.
+
+        The client needs no credentials: the call is the ``voice-call``
+        command, run by the service with its own pairing. The request may
+        carry ``full_duplex``, ``mic_threshold``, ``idle_timeout``,
+        ``overall_timeout``, ``thread_id``, ``wake_word``,
+        ``wake_sensitivity`` and ``wake_timeout``, with the command's
+        meanings; anything else is refused (``voice_call_arguments``).
+
+        The answer is an NDJSON stream: ``type: ready`` once the command has
+        started, ``type: voice_event`` (with ``event``, a ``voice-call
+        --events`` record) for each step of the call, then ``type: ended``
+        (with ``exit_code``, the command's) or ``type: error`` (with
+        ``error``). The client hangs up by closing the connection, or by
+        sending anything more: it then still gets the call's last events
+        and ``ended``. One call at a time.
+        """
+        command = None
+        pipe = None
+        tasks = []
+        mine = False
+
+        async def write(value):
+            writer.write(json.dumps(value).encode() + b"\n")
+            await asyncio.wait_for(writer.drain(), LOCAL_WRITE_TIMEOUT_S)
+
+        def release():
+            """Make room for the next call, once this one's command is gone (or never started): before the client
+            reads how it ended, so the call it starts right then is not taken for a second one."""
+            nonlocal mine
+            if mine and (command is None or command.process.returncode is not None):
+                self._voice_call = mine = False
+
+        try:
+            if not config.local_voice():
+                raise ValueError(f"voice calls from this socket are off; set {config.LOCAL_VOICE_ENV}=1 "
+                                 "in the service's environment")
+            session = self._routable()
+            if session is None:
+                raise ConnectionError("not connected to the Muse")
+            arguments = voice_call_arguments(request, session.vm_id)
+            if self._voice_call:
+                raise ConnectionError("a voice call is already running")
+            self._voice_call = mine = True
+            command = _VoiceCommand(await asyncio.to_thread(self._start_voice_call, arguments))
+            output = asyncio.StreamReader(limit=MAX_VOICE_EVENT)
+            pipe, _ = await asyncio.get_running_loop().connect_read_pipe(
+                lambda: asyncio.StreamReaderProtocol(output), command.process.stdout)
+            await write({"type": "ready"})
+
+            async def forward():
+                while True:
+                    try:
+                        line = await output.readline()
+                    except ValueError:   # a line over the limit: not this command's events
+                        raise RuntimeError("voice-call output is not its events") from None
+                    if not line:
+                        return
+                    event = voice_event(line)
+                    if event is not None:
+                        await write({"type": "voice_event", "event": event})
+
+            events = asyncio.create_task(forward())
+            tasks = [events, asyncio.create_task(reader.read(1)), asyncio.create_task(self._stop.wait())]
+            done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            # Its output ended by itself: the call is over. Anything else hangs up: the client went or asked to,
+            # the service is stopping, or the output couldn't be passed on.
+            ended = events in done and events.exception() is None
+            exit_code = await command.end(hang_up=not ended)
+            await asyncio.wait_for(events, CLEANUP_S)   # the last events: the command has exited, so its output ends
+            release()
+            await write({"type": "ended", "exit_code": exit_code})
+        except Exception as exc:
+            error = str(exc) if isinstance(exc, (ValueError, ConnectionError)) else "voice call failed"
+            if not isinstance(exc, (ValueError, ConnectionError, OSError, asyncio.TimeoutError)):
+                log.warning("local voice call failed: %s", type(exc).__name__)
+            release()
+            try:
+                await write({"type": "error", "error": error})
+            except (OSError, asyncio.TimeoutError):
+                pass
+        finally:
+            writer.close()
+            for task in tasks:
+                task.cancel()
+                task.add_done_callback(_retrieve)
+            try:
+                if command is not None and command.process.returncode is None:
+                    # Never leave a call open with nobody holding it (also when this task is cancelled: the
+                    # service is ending).
+                    await command.end(hang_up=True)
+            finally:
+                if pipe is not None:
+                    pipe.close()
+                if mine:
+                    self._voice_call = mine = False
 
     def _local_muse_name(self) -> dict:
         session = self._routable()

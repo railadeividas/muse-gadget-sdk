@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import os
 import sys
@@ -220,14 +221,28 @@ def cmd_voice_call(args: argparse.Namespace) -> int:
             and not args.wake_word):
         print("Wake-word options require --wake-word.", file=sys.stderr)
         return 2
+    if args.events and (args.mic_stats or args.video_out or args.video_player):
+        print("--events is only available for voice-only calls without --mic-stats.", file=sys.stderr)
+        return 2
+
+    def tell(event, text=None, **fields):
+        """One step of the call: the line a person reads, or with --events its JSON record (flushed, since the
+        reader is a program on a pipe). The fields are words this command chose, never text from Muse or an error."""
+        if args.events:
+            print(json.dumps({"event": event, **fields}), file=report, flush=True)
+        elif text:
+            print(text, file=report)
+
     pairing = config.load_json(config.PAIRING_FILE)
     if not pairing or not pairing.get("access_token"):
         print("Not paired; run `musegadget pair` first.", file=sys.stderr)
+        tell("failed", reason="not_paired")
         return 1
     ident = identity.load_or_create()
     if ident.paired is None:
         # Its tokens are another id's (identity.py): never used under this one.
         print(f"{config.NO_NODE_ID} Run `musegadget pair --force` to pair again.", file=sys.stderr)
+        tell("failed", reason="not_paired")
         return 1
     # WebSocket debug logs include the Authorization header. Never enable them
     # for a credentialed call, even when the CLI was invoked with -v.
@@ -270,6 +285,7 @@ def cmd_voice_call(args: argparse.Namespace) -> int:
         connection = asyncio.create_task(session.run(stop))
         try:
             await session.wait_transport_ready(TRANSPORT_READY_TIMEOUT_S)
+            tell("connected")
             options = dict(device_id=node_id, thread_id=args.thread_id,
                            half_duplex=not args.full_duplex, mic_threshold=args.mic_threshold,
                            idle_timeout=args.idle_timeout, overall_timeout=args.overall_timeout)
@@ -331,19 +347,20 @@ def cmd_voice_call(args: argparse.Namespace) -> int:
             while True:
                 listener = WakeWordInput(audio.frames(), detector, realtime=args.live)
                 try:
-                    print("Listening locally for Hey Muse (Ctrl-C to stop).", file=report)
+                    tell("listening", "Listening locally for Hey Muse (Ctrl-C to stop).")
                     wait = listener.wait()
                     detected = (await asyncio.wait_for(wait, args.wake_timeout)
                                 if args.wake_timeout else await wait)
                     if not detected:
                         return "no_wake_word"
-                    print("Hey Muse detected; starting voice call.", file=report)
+                    tell("wake_word", "Hey Muse detected; starting voice call.")
                     reason = await invoke(audio, listener)
                 finally:
                     await listener.aclose()
                 if not args.live:
                     return reason
-                print(f"Voice call ended: {reason}; returning to wake-word listening.", file=report)
+                tell("ended", f"Voice call ended: {reason}; returning to wake-word listening.",
+                     reason=reason, listening=True)
         finally:
             for signum in (signal.SIGINT, signal.SIGTERM):
                 loop.remove_signal_handler(signum)
@@ -364,6 +381,7 @@ def cmd_voice_call(args: argparse.Namespace) -> int:
                 detector = WakeWordDetector(model_path=args.wake_model, sensitivity=args.wake_sensitivity)
             except WakeWordUnavailableError as exc:
                 print(f"Wake word unavailable: {exc}", file=sys.stderr)
+                tell("failed", reason="wake_word_unavailable")
                 return 1
             guard = ("" if video else f", and a call that hears no speech in its first "
                      f"{WAKE_SPEECH_TIMEOUT:g} s ends")
@@ -373,15 +391,16 @@ def cmd_voice_call(args: argparse.Namespace) -> int:
                   file=sys.stderr)
         audio = LiveAudio() if args.live else WavAudio(args.in_wav, args.out_wav)
         reason = asyncio.run(run(audio))
-        print(f"{'Video' if video else 'Voice'} call ended: {reason}.", file=report)
+        tell("ended", f"{'Video' if video else 'Voice'} call ended: {reason}.", reason=reason, listening=False)
         return 0
     except (KeyboardInterrupt, asyncio.CancelledError):
-        print(f"{'Video' if video else 'Voice'} call stopped.", file=report)
+        tell("stopped", f"{'Video' if video else 'Voice'} call stopped.")
         return 130
     except Exception as exc:
         # Exception bodies from network/device libraries may echo credentials
         # or user data. Keep CLI diagnostics limited to the failure class.
         print(f"{'Video' if video else 'Voice'} call failed ({type(exc).__name__}).", file=sys.stderr)
+        tell("failed", reason="error", error_type=type(exc).__name__)
         return 1
     finally:
         if detector is not None:
@@ -562,6 +581,9 @@ def main(argv: list[str] | None = None) -> int:
     voice.add_argument("--wake-timeout", type=positive_seconds,
                        help="optional maximum seconds waiting for a wake word")
     voice.add_argument("--thread-id", help="target thread, otherwise the primary thread")
+    voice.add_argument("--events", action="store_true",
+                       help="print the call's steps as JSON lines on standard output, for a program that runs "
+                            "this command (voice-only calls)")
     voice.add_argument("--video-out", metavar="FILE",
                        help="make a video call and write Muse's video as H.264 to FILE (- for standard output)")
     voice.add_argument("--video-player", nargs="?", const="auto", metavar="PLAYER",

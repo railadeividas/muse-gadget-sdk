@@ -68,6 +68,9 @@ _LOCKED_FILES = (PAIRING_FILE, _NEXT_PAIRING_FILE)
 # "1": pairing and the saved pairing take any server host (server_hosts.py).
 # Off by default; turn it on only for development.
 CUSTOM_SERVER_HOSTS_ENV = "MUSEGADGET_CUSTOM_SERVER_HOSTS"
+# "1": programs that can reach the service's socket may start a live voice call through it (service.py,
+# `voice_call`). Off by default: a call opens the microphone, and the command account can reach the socket.
+LOCAL_VOICE_ENV = "MUSEGADGET_LOCAL_VOICE"
 COMMANDS_DIR_ENV = "MUSEGADGET_COMMANDS_DIR"
 DEFAULT_COMMANDS_DIR = Path("/etc/musegadget/commands.d")
 # mgst_ plus 43 canonical base64url characters, as issued by gadgets.muse.ai.
@@ -80,6 +83,11 @@ NO_NODE_ID = "Saved pairing has no node id (it was made by an earlier version)."
 def custom_server_hosts() -> bool:
     """Whether any server host is accepted (CUSTOM_SERVER_HOSTS_ENV), for development."""
     return os.environ.get(CUSTOM_SERVER_HOSTS_ENV) == "1"
+
+
+def local_voice() -> bool:
+    """Whether the service starts voice calls for its socket's clients (LOCAL_VOICE_ENV)."""
+    return os.environ.get(LOCAL_VOICE_ENV) == "1"
 
 
 def state_dir() -> Path:
