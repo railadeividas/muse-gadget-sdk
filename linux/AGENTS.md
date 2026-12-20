@@ -422,6 +422,18 @@ never has a command's parameters, output or error message.
   for a program that runs the command. An event carries only words this
   command chose: a failure is its exception's class, never its text. It is
   refused with `--mic-stats` and the video options, whose output is text.
+- The local socket's `{"op": "pairing"}` (`Service._local_pairing`) says
+  whether the device is paired and its Bluetooth name, and nothing of the
+  pairing. `{"op": "pair"}` (`Service._local_pair`) holds Bluetooth setup
+  open for a client with no credentials: the service starts `pair --events`
+  as its own child and passes on only `open` and `ended`
+  (`service.pair_event`). It is off unless `MUSEGADGET_LOCAL_PAIR=1` is in
+  the service's environment. The request may choose only `timeout`
+  (`service.pair_arguments`); never let it pass `--force`, so a program on
+  the device cannot replace a pairing. One setup at a time; the client's
+  disconnect, any further byte from it, or the service stopping closes
+  setup with one SIGINT. `tests/test_local_pair.py` and
+  `tests/test_pair_events_cli.py` cover both.
 - The local socket's `{"op": "voice_call"}` (`Service._local_voice_call`)
   holds a call for a client with no credentials: the service starts
   `voice-call --live --events` as its own child (`reaper.ReapingPopen`, so

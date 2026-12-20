@@ -43,13 +43,28 @@ def _setup_open(window: SetupWindow) -> None:
 
 
 def cmd_pair(args: argparse.Namespace) -> int:
+    def tell(event, **fields):
+        """With --events, one step of setup as a JSON record (flushed, since the reader is a program on a pipe).
+        The fields are words and numbers this command chose, never text from the app or an error."""
+        if args.events:
+            print(json.dumps({"event": event, **fields}), flush=True)
+
+    def opened(window: SetupWindow) -> None:
+        if args.events:
+            tell("open", ble_name=window.ble_name, timeout_s=window.timeout_s)
+        else:
+            _setup_open(window)
+
     try:
-        result = pair(on_open=_setup_open, force=args.force, timeout_s=args.timeout)
+        result = pair(on_open=opened, force=args.force, timeout_s=args.timeout)
     except BluetoothUnavailable as exc:
         print(exc, file=sys.stderr)
+        tell("ended", outcome="bluetooth_unavailable")
         return 1
+    tell("ended", outcome=result.outcome.value)
     if result.outcome is PairOutcome.PAIRED:
-        print("Paired.")
+        if not args.events:
+            print("Paired.")
         return 0
     print({
         PairOutcome.ALREADY_PAIRED: "Already paired. Run `musegadget unpair` first, or pass --force.",
@@ -529,6 +544,8 @@ def main(argv: list[str] | None = None) -> int:
     pair_parser.add_argument("--timeout", type=int, default=SETUP_WINDOW_S,
                              help="seconds to keep setup open (default: %(default)s)")
     pair_parser.add_argument("--force", action="store_true", help="pair even if already paired")
+    pair_parser.add_argument("--events", action="store_true",
+                             help="print setup's steps as JSON lines, for a program that runs this command")
     pair_parser.set_defaults(func=cmd_pair)
 
     run = sub.add_parser("run", help="stay connected to the Muse and serve its commands")

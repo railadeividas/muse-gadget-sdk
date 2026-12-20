@@ -430,6 +430,63 @@ its usual lines, for any program that runs the command itself:
 | `stopped` | the command was told to stop | |
 | `failed` | no call, or it broke | `reason`: `not_paired`, `wake_word_unavailable` or `error`; with `error`, `error_type` names the exception's class |
 
+### Pairing from another program
+
+`pair` saves the pairing, so on an installed device it needs root. A program
+that runs as another account, such as a kiosk's own screen with a "pair"
+button, can ask the service instead. It needs no credentials and gets none,
+only access to the service's socket.
+
+Whether the device is paired is always answered:
+
+```json
+{"op": "pairing"}
+```
+
+```json
+{"ok": true, "paired": false, "needs_force": false, "ble_name": "MuseGadgetABCDEF", "can_pair": true, "pairing": false}
+```
+
+- `paired`: a pairing is saved and usable. `needs_force`: one is saved but
+  broken, and only `sudo musegadget pair --force` replaces it.
+- `ble_name`: the name to choose in the Muse app during setup.
+- `can_pair`: the `pair` request below is on. `pairing`: a client holds
+  setup open now.
+
+Opening setup is off by default, because it lets everything that can reach
+the socket, including the commands your Muse runs, open the device to
+whoever is near with the Muse app. Turn it on in the service's environment
+and restart it:
+
+```sh
+sudo mkdir -p /etc/systemd/system/musegadget.service.d
+printf '[Service]\nEnvironment=MUSEGADGET_LOCAL_PAIR=1\n' |
+  sudo tee /etc/systemd/system/musegadget.service.d/local-pair.conf
+sudo systemctl daemon-reload && sudo systemctl restart musegadget
+```
+
+```json
+{"op": "pair", "timeout": 600}
+```
+
+```json
+{"type": "ready"}
+{"type": "pair_event", "event": {"event": "open", "ble_name": "MuseGadgetABCDEF", "timeout_s": 600}}
+{"type": "pair_event", "event": {"event": "ended", "outcome": "paired"}}
+{"type": "ended", "exit_code": 0}
+```
+
+- The service runs `musegadget pair --events` and passes its events on. The
+  request may set only `timeout` (30 to 1800 seconds). It can never force: a
+  device that is paired answers `already_paired` and stays paired.
+- `outcome` is `paired`, `already_paired`, `invalid_sdk_token`,
+  `window_closed` or `bluetooth_unavailable` (the service's log says why).
+- Setup stays open for as long as the client stays connected. Closing the
+  connection, or sending anything more, closes setup; the client then still
+  gets the last events and `ended`. One setup at a time.
+- Before setup opens, a refusal is `{"type": "error", "error": "..."}`.
+- After `paired` the service connects by itself, within half a minute.
+
 ### Lifecycle diagnostics
 
 Operation-level server errors after readiness are advisory; they increment

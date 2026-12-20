@@ -82,6 +82,15 @@ _VOICE_OPTIONS = frozenset((
 _VOICE_EVENTS = frozenset(("listening", "wake_word", "connected", "ended", "stopped", "failed"))
 _VOICE_EVENT_FIELDS = ("reason", "listening", "error_type")
 _THREAD_ID_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.:-]{0,127}")
+# A local client's Bluetooth setup (Service._local_pair): how long it may ask setup to stay open, the outcomes
+# `pair --events` reports, and how long the command has to close setup once asked.
+PAIR_MIN_TIMEOUT_S = 30
+PAIR_MAX_TIMEOUT_S = 1800
+PAIR_STOP_S = 10.0
+_PAIR_OUTCOMES = frozenset((
+    "paired", "already_paired", "invalid_sdk_token", "window_closed", "bluetooth_unavailable",
+))
+_BLE_NAME_RE = re.compile(r"[A-Za-z0-9_-]{1,32}")
 # How often a session checks that its pairing is still the one saved (a local unpair or pairing changes it).
 OWNER_POLL_S = 1.0
 # Device access tokens live about 4 hours; rotate at 3.
@@ -299,23 +308,62 @@ def voice_event(line: bytes) -> dict | None:
     return {"event": event["event"], **fields}
 
 
-class _VoiceCommand:
-    """The ``voice-call`` command one local client's call runs in."""
+def pair_arguments(request: dict) -> list[str]:
+    """The ``pair`` arguments of a local ``pair`` request.
 
-    def __init__(self, process: subprocess.Popen) -> None:
+    A request chooses only how long setup stays open (``timeout``, whole seconds). It can never pass ``--force``:
+    a program on this device must not replace the pairing of a device that has one. Raises ValueError naming the
+    option that is wrong.
+    """
+    unknown = sorted(set(request) - {"op", "timeout"})
+    if unknown:
+        raise ValueError(f"pair has no option {unknown[0]!r}")
+    arguments = ["pair", "--events"]
+    timeout = request.get("timeout")
+    if timeout is not None:
+        if isinstance(timeout, bool) or not isinstance(timeout, int) \
+                or not PAIR_MIN_TIMEOUT_S <= timeout <= PAIR_MAX_TIMEOUT_S:
+            raise ValueError(f"timeout must be whole seconds from {PAIR_MIN_TIMEOUT_S} to {PAIR_MAX_TIMEOUT_S}")
+        arguments.append(f"--timeout={timeout}")
+    return arguments
+
+
+def pair_event(line: bytes) -> dict | None:
+    """One line of ``pair --events`` as the event a local client gets, or None for any other line: ``open`` with
+    the Bluetooth name to choose in the Muse app and how long setup stays open, or ``ended`` with its outcome."""
+    try:
+        event = json.loads(line)
+    except ValueError:
+        return None
+    if not isinstance(event, dict):
+        return None
+    if event.get("event") == "open":
+        name, timeout = event.get("ble_name"), event.get("timeout_s")
+        if isinstance(name, str) and _BLE_NAME_RE.fullmatch(name) and type(timeout) is int and timeout > 0:
+            return {"event": "open", "ble_name": name, "timeout_s": timeout}
+    if event.get("event") == "ended" and isinstance(event.get("outcome"), str) and event["outcome"] in _PAIR_OUTCOMES:
+        return {"event": "ended", "outcome": event["outcome"]}
+    return None
+
+
+class _VoiceCommand:
+    """The command one local client's voice call, or Bluetooth setup, runs in."""
+
+    def __init__(self, process: subprocess.Popen, stop_s: float = VOICE_STOP_S) -> None:
         self.process = process
+        self._stop_s = stop_s
         self._hung_up = False
 
     async def end(self, hang_up: bool) -> int:
         """The command's exit status. ``hang_up`` asks it to stop first (SIGINT, once: a second one would cut short
-        its end-call to Muse). A command still there VOICE_STOP_S later is killed."""
+        its end-call to Muse). A command still there ``stop_s`` later is killed."""
         if hang_up and not self._hung_up:
             self._hung_up = True
             self._send(signal.SIGINT)
         try:
-            return await asyncio.to_thread(self.process.wait, VOICE_STOP_S)
+            return await asyncio.to_thread(self.process.wait, self._stop_s)
         except subprocess.TimeoutExpired:
-            log.warning("the voice call did not end in %g s; killing it", VOICE_STOP_S)
+            log.warning("a local client's command did not end in %g s; killing it", self._stop_s)
         self._send(signal.SIGKILL)
         return await asyncio.to_thread(self.process.wait)
 
@@ -357,6 +405,7 @@ class Service:
     # message they answer, so two waits on one chat would take each other's.
     _reply_waits: dict[str, tuple[asyncio.Lock, int]] = field(default_factory=dict, init=False, repr=False)
     _voice_call: bool = field(default=False, init=False, repr=False)   # a local client's voice call is running
+    _pairing: bool = field(default=False, init=False, repr=False)   # a local client holds Bluetooth setup open
 
     def __post_init__(self) -> None:
         check_model(self.model_id, self.model_name, self.guide)
@@ -760,6 +809,13 @@ class Service:
         and holds it for as long as the client stays connected
         (``_local_voice_call``). Off unless ``MUSEGADGET_LOCAL_VOICE=1`` is
         in the service's environment.
+
+        ``{"op": "pairing"}`` gets ``{"ok": true, "paired": ..., ...}``:
+        whether this device is paired, without anything of the pairing
+        (``_local_pairing``). ``{"op": "pair"}`` opens Bluetooth setup, as
+        ``musegadget pair`` does, and holds it open for as long as the client
+        stays connected (``_local_pair``). Off unless
+        ``MUSEGADGET_LOCAL_PAIR=1`` is in the service's environment.
         """
         path.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
         if path.exists():
@@ -789,8 +845,13 @@ class Service:
                 if isinstance(request, dict) and request.get("op") == "voice_call":
                     await self._local_voice_call(request, reader, writer)
                     return
+                if isinstance(request, dict) and request.get("op") == "pair":
+                    await self._local_pair(request, reader, writer)
+                    return
                 if isinstance(request, dict) and request.get("op") == "muse_name":
                     reply = self._local_muse_name()
+                elif isinstance(request, dict) and request.get("op") == "pairing":
+                    reply = await asyncio.to_thread(self._local_pairing)
                 else:
                     reply = await self._local_request(line)
         except Exception as exc:
@@ -985,6 +1046,114 @@ class Service:
                     pipe.close()
                 if mine:
                     self._voice_call = mine = False
+
+    def _local_pairing(self) -> dict:
+        """Whether this device is paired, for a local client that cannot read the pairing: ``paired`` (a pairing
+        is saved and usable), ``needs_force`` (one is saved but broken: only ``musegadget pair --force`` replaces
+        it), the Bluetooth name setup shows in the Muse app, ``can_pair`` (this socket's ``pair`` is on) and
+        ``pairing`` (a client holds setup open now). Nothing of the pairing itself."""
+        saved = config.load_json(config.PAIRING_FILE)
+        usable = bool(saved) and config.pairing_problem(saved) is None
+        return {"ok": True, "paired": usable, "needs_force": bool(saved) and not usable,
+                "ble_name": self.identity.ble_name, "can_pair": config.local_pair(), "pairing": self._pairing}
+
+    def _start_pair(self, arguments: list[str]) -> subprocess.Popen:
+        """Start ``musegadget pair`` as the service's own child: the same program and state directory, so the
+        pairing it saves is the one the service then runs with. Its events come on standard output."""
+        return reaper.ReapingPopen([sys.executable, "-m", "musegadget", *arguments],
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
+
+    async def _local_pair(self, request, reader, writer) -> None:
+        """Hold Bluetooth setup open for a local client.
+
+        The client needs no credentials and gets none: setup is the ``pair``
+        command, run by the service, which saves the pairing in its own
+        state directory. The request may carry ``timeout`` (seconds setup
+        stays open); never ``--force``, so a paired device stays paired
+        (``pair_arguments``).
+
+        The answer is an NDJSON stream: ``type: ready`` once the command has
+        started, ``type: pair_event`` (with ``event``, a ``pair --events``
+        record: ``open`` with ``ble_name`` and ``timeout_s``, then ``ended``
+        with ``outcome``), then ``type: ended`` (with ``exit_code``, the
+        command's) or ``type: error`` (with ``error``). The client closes
+        setup by closing the connection, or by sending anything more: it then
+        still gets the last events and ``ended``. One setup at a time.
+        """
+        command = None
+        pipe = None
+        tasks = []
+        mine = False
+
+        async def write(value):
+            writer.write(json.dumps(value).encode() + b"\n")
+            await asyncio.wait_for(writer.drain(), LOCAL_WRITE_TIMEOUT_S)
+
+        def release():
+            nonlocal mine
+            if mine and (command is None or command.process.returncode is not None):
+                self._pairing = mine = False
+
+        try:
+            if not config.local_pair():
+                raise ValueError(f"pairing from this socket is off; set {config.LOCAL_PAIR_ENV}=1 "
+                                 "in the service's environment")
+            arguments = pair_arguments(request)
+            if self._pairing:
+                raise ConnectionError("setup is already open")
+            self._pairing = mine = True
+            command = _VoiceCommand(await asyncio.to_thread(self._start_pair, arguments), PAIR_STOP_S)
+            output = asyncio.StreamReader(limit=MAX_VOICE_EVENT)
+            pipe, _ = await asyncio.get_running_loop().connect_read_pipe(
+                lambda: asyncio.StreamReaderProtocol(output), command.process.stdout)
+            await write({"type": "ready"})
+
+            async def forward():
+                while True:
+                    try:
+                        line = await output.readline()
+                    except ValueError:   # a line over the limit: not this command's events
+                        raise RuntimeError("pair output is not its events") from None
+                    if not line:
+                        return
+                    event = pair_event(line)
+                    if event is not None:
+                        await write({"type": "pair_event", "event": event})
+
+            events = asyncio.create_task(forward())
+            tasks = [events, asyncio.create_task(reader.read(1)), asyncio.create_task(self._stop.wait())]
+            done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            # Its output ended by itself: setup is over. Anything else closes it: the client went or asked to,
+            # the service is stopping, or the output couldn't be passed on.
+            ended = events in done and events.exception() is None
+            exit_code = await command.end(hang_up=not ended)
+            await asyncio.wait_for(events, CLEANUP_S)   # the last events: the command has exited, so its output ends
+            release()
+            await write({"type": "ended", "exit_code": exit_code})
+        except Exception as exc:
+            error = str(exc) if isinstance(exc, (ValueError, ConnectionError)) else "pairing failed"
+            if not isinstance(exc, (ValueError, ConnectionError, OSError, asyncio.TimeoutError)):
+                log.warning("local pairing failed: %s", type(exc).__name__)
+            release()
+            try:
+                await write({"type": "error", "error": error})
+            except (OSError, asyncio.TimeoutError):
+                pass
+        finally:
+            writer.close()
+            for task in tasks:
+                task.cancel()
+                task.add_done_callback(_retrieve)
+            try:
+                if command is not None and command.process.returncode is None:
+                    # Never leave setup open with nobody holding it (also when this task is cancelled: the
+                    # service is ending).
+                    await command.end(hang_up=True)
+            finally:
+                if pipe is not None:
+                    pipe.close()
+                if mine:
+                    self._pairing = mine = False
 
     def _local_muse_name(self) -> dict:
         session = self._routable()
