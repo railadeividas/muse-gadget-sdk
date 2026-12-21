@@ -500,6 +500,8 @@ class Service:
     _voice_call: bool = field(default=False, init=False, repr=False)   # a local client's voice call is running
     _voice_note: bool = field(default=False, init=False, repr=False)   # a local client's voice note is under way
     _pairing: bool = field(default=False, init=False, repr=False)   # a local client holds Bluetooth setup open
+    _vm_asleep: bool = field(default=False, init=False, repr=False)   # the last session found the VM unreachable
+    _wake_refused: bool = field(default=False, init=False, repr=False)   # the API refused this device's last wake
 
     def __post_init__(self) -> None:
         check_model(self.model_id, self.model_name, self.guide)
@@ -583,6 +585,9 @@ class Service:
                 forget_owner_of(pairing)
                 log.warning("pairing removed; run `musegadget pair` to set up again")
                 continue
+            # For a local client (``_local_pairing``): the edge couldn't reach the VM, which is what a suspended VM
+            # looks like. Any other ending (a session that ran, or failed otherwise) says it is not that.
+            self._vm_asleep = outcome is Outcome.UNREACHABLE
             healthy = lasted >= HEALTHY_SESSION_S
             if healthy:
                 backoff.reset()
@@ -768,6 +773,7 @@ class Service:
             return
         if status is not None and (200 <= status < 300 or status in (401, 403, 404)):
             hold.backoff = 0.0   # the API's word on the wake: the limit is over (other answers say nothing)
+            self._wake_refused = status in (401, 403, 404)
         if status in (401, 403, 404):
             hold.until = time.monotonic() + _jittered(WAKE_REFUSED_INTERVAL_S)
             if status == 404 and not hold.missing_logged:
@@ -1282,11 +1288,14 @@ class Service:
         """Whether this device is paired, for a local client that cannot read the pairing: ``paired`` (a pairing
         is saved and usable), ``needs_force`` (one is saved but broken: only ``musegadget pair --force`` replaces
         it), the Bluetooth name setup shows in the Muse app, ``can_pair`` (this socket's ``pair`` is on) and
-        ``pairing`` (a client holds setup open now). Nothing of the pairing itself."""
+        ``pairing`` (a client holds setup open now). Also ``asleep``: there is no session now and the last one found
+        the VM unreachable (suspended, say: the edge answered 502); and ``can_wake``: false once the Muse API has
+        refused or has no wake for this device, so only the Muse app wakes the VM. Nothing of the pairing itself."""
         saved = config.load_json(config.PAIRING_FILE)
         usable = bool(saved) and config.pairing_problem(saved) is None
         return {"ok": True, "paired": usable, "needs_force": bool(saved) and not usable,
-                "ble_name": self.identity.ble_name, "can_pair": config.local_pair(), "pairing": self._pairing}
+                "ble_name": self.identity.ble_name, "can_pair": config.local_pair(), "pairing": self._pairing,
+                "asleep": self._vm_asleep and self._routable() is None, "can_wake": not self._wake_refused}
 
     def _start_pair(self, arguments: list[str]) -> subprocess.Popen:
         """Start ``musegadget pair`` as the service's own child: the same program and state directory, so the

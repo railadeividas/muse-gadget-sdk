@@ -509,7 +509,7 @@ Whether the device is paired is always answered:
 ```
 
 ```json
-{"ok": true, "paired": false, "needs_force": false, "ble_name": "MuseGadgetABCDEF", "can_pair": true, "pairing": false}
+{"ok": true, "paired": false, "needs_force": false, "ble_name": "MuseGadgetABCDEF", "can_pair": true, "pairing": false, "asleep": false, "can_wake": true}
 ```
 
 - `paired`: a pairing is saved and usable. `needs_force`: one is saved but
@@ -517,6 +517,10 @@ Whether the device is paired is always answered:
 - `ble_name`: the name to choose in the Muse app during setup.
 - `can_pair`: the `pair` request below is on. `pairing`: a client holds
   setup open now.
+- `asleep`: the service has no session, and its last try found the Muse VM
+  unreachable (a suspended VM answers 502). `can_wake`: false once the Muse
+  API has refused, or has no, wake for this device; then only opening the
+  Muse app wakes the VM, and the service connects again by itself.
 
 Opening setup is off by default, because it lets everything that can reach
 the socket, including the commands your Muse runs, open the device to

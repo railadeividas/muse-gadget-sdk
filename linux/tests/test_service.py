@@ -1201,10 +1201,17 @@ def test_an_unreachable_vm_is_woken_at_most_once_per_interval(paired_device, no_
                         lambda *args, **kwargs: refreshed.append(args) or (None, 500))
     pending = iter([Outcome.UNREACHABLE] * 5 + [Outcome.CLOSED])
     waited = []
+    lamp_seen = {}
 
     class Lamp(Service):
         async def serve(self, session, vm, stop):
-            return next(pending, Outcome.STOPPED)
+            outcome = next(pending, Outcome.STOPPED)
+            if outcome is Outcome.CLOSED:
+                lamp_seen["asleep_after_unreachable"] = self._vm_asleep
+            if outcome is Outcome.STOPPED:
+                lamp_seen["asleep_at_end"] = self._vm_asleep
+                lamp_seen["wake_refused"] = self._wake_refused
+            return outcome
 
         async def _sleep(self, seconds):
             waited.append(seconds)
@@ -1230,6 +1237,10 @@ def test_an_unreachable_vm_is_woken_at_most_once_per_interval(paired_device, no_
     else:
         assert woken == [("a", "vm-1", 100.0), ("a", "vm-1", 130.0)]
     assert refreshed == []      # no wake's answer is a refused token
+    # What a local client hears: the last session (CLOSED) was not the VM asleep; a refused or missing wake stays.
+    assert lamp_seen["asleep_after_unreachable"] is True
+    assert lamp_seen["asleep_at_end"] is False
+    assert lamp_seen["wake_refused"] is (wake_status in (401, 404))
 
 
 def test_a_limited_wake_waits_its_retry_after_else_backs_off(paired_device, no_wake_jitter, monkeypatch, caplog):

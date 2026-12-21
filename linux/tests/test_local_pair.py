@@ -133,7 +133,7 @@ def test_an_unpaired_device_says_so_and_names_itself(state, monkeypatch):
     async def check(service, path):
         assert await ask(path, b'{"op": "pairing"}\n') == {
             "ok": True, "paired": False, "needs_force": False, "ble_name": service.identity.ble_name,
-            "can_pair": False, "pairing": False,
+            "can_pair": False, "pairing": False, "asleep": False, "can_wake": True,
         }
 
     run_with_socket(check)
@@ -150,7 +150,20 @@ def test_a_paired_device_says_so_and_nothing_of_the_pairing(state, monkeypatch):
         }))
         reply = await ask(path, b'{"op": "pairing"}\n')
         assert reply == {"ok": True, "paired": True, "needs_force": False, "ble_name": service.identity.ble_name,
-                         "can_pair": True, "pairing": False}
+                         "can_pair": True, "pairing": False, "asleep": False, "can_wake": True}
+
+    run_with_socket(check)
+
+
+def test_a_vm_found_asleep_says_so_and_whether_this_device_can_wake_it(state):
+    async def check(service, path):
+        service._vm_asleep = True
+        service._wake_refused = True
+        reply = await ask(path, b'{"op": "pairing"}\n')
+        assert (reply["asleep"], reply["can_wake"]) == (True, False)
+        service._wake_refused = False
+        reply = await ask(path, b'{"op": "pairing"}\n')
+        assert (reply["asleep"], reply["can_wake"]) == (True, True)
 
     run_with_socket(check)
 
