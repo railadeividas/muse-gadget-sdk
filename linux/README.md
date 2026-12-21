@@ -391,6 +391,13 @@ sudo systemctl daemon-reload && sudo systemctl restart musegadget
 The call needs the `voice` extra in the service's own environment and uses
 the default microphone and speaker of the service's account.
 
+When the microphone and the speaker both run at 24 kHz, the call shares one
+duplex audio stream between them. Some PortAudio and ALSA pairs crash in a
+duplex stream (PortAudio 19.6 on a Raspberry Pi with HDMI output and a USB
+microphone ends the call with a segmentation fault). Put
+`Environment=MUSEGADGET_SEPARATE_AUDIO_STREAMS=1` in the same drop-in to
+open two streams instead.
+
 Send one JSON line to `/run/musegadget/musegadget.sock` and read JSON lines
 back:
 

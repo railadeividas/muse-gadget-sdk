@@ -74,6 +74,10 @@ LOCAL_VOICE_ENV = "MUSEGADGET_LOCAL_VOICE"
 # "1": programs that can reach the service's socket may open Bluetooth setup through it while the device is not
 # paired (service.py, `pair`). Off by default: setup lets whoever is near pair the device with their Muse.
 LOCAL_PAIR_ENV = "MUSEGADGET_LOCAL_PAIR"
+# "1": live audio opens capture and playback as two streams even when both run at 24 kHz (voice_audio.py,
+# LiveAudio). Some PortAudio and ALSA pairs crash in a duplex stream, such as PortAudio 19.6 on a Raspberry Pi
+# with HDMI output and a USB microphone.
+SEPARATE_AUDIO_STREAMS_ENV = "MUSEGADGET_SEPARATE_AUDIO_STREAMS"
 COMMANDS_DIR_ENV = "MUSEGADGET_COMMANDS_DIR"
 DEFAULT_COMMANDS_DIR = Path("/etc/musegadget/commands.d")
 # mgst_ plus 43 canonical base64url characters, as issued by gadgets.muse.ai.
@@ -91,6 +95,11 @@ def custom_server_hosts() -> bool:
 def local_voice() -> bool:
     """Whether the service starts voice calls for its socket's clients (LOCAL_VOICE_ENV)."""
     return os.environ.get(LOCAL_VOICE_ENV) == "1"
+
+
+def separate_audio_streams() -> bool:
+    """Whether live audio never shares one duplex stream (SEPARATE_AUDIO_STREAMS_ENV)."""
+    return os.environ.get(SEPARATE_AUDIO_STREAMS_ENV) == "1"
 
 
 def local_pair() -> bool:

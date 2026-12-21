@@ -118,6 +118,24 @@ def test_capture_prefers_native_24k(monkeypatch):
     assert audio._input_stream.calls == ["start", "abort", "close"]
 
 
+def test_separate_streams_at_native_24k_when_asked(monkeypatch):
+    monkeypatch.setenv("MUSEGADGET_SEPARATE_AUDIO_STREAMS", "1")
+    audio = open_audio(monkeypatch, (24000,), (24000,))
+    try:
+        assert audio._input_stream is not audio._output_stream
+        assert audio._input_stream.options["samplerate"] == 24000
+        assert audio._output_stream.options["samplerate"] == 24000
+        assert audio._input_stream.options["blocksize"] == 960
+        assert audio._output_stream.options["blocksize"] == 960
+        assert audio._input_stream.calls == ["start"]
+        assert audio._output_stream.calls == ["start"]
+        audio.write(struct.pack("<h", 1000))
+        assert struct.unpack_from("<h", playback(audio)) == (1000,)
+    finally:
+        audio.close()
+    assert audio._input_stream.closed and audio._output_stream.closed
+
+
 def test_capture_falls_back_to_48k_independently_of_playback(resampled_audio):
     assert resampled_audio._input_stream.options["samplerate"] == 48000
     assert resampled_audio._input_stream.options["blocksize"] == 1920

@@ -25,6 +25,8 @@ import threading
 import wave
 from collections import deque
 from contextlib import ExitStack
+
+from musegadget import config
 from operator import mul
 from pathlib import Path
 
@@ -175,7 +177,8 @@ class LiveAudio:
     an unbounded event-loop queue when it stalls. Capture retains only the
     newest 320 ms; a gated mic is consumed and discarded by VoiceCall.
 
-    Native 24 kHz capture and playback share a duplex stream. Otherwise,
+    Native 24 kHz capture and playback share a duplex stream, unless
+    config.separate_audio_streams() asks for two streams. Otherwise,
     capture and playback use separate streams at their probed rates, with
     FIR decimation on 48 kHz capture and linear interpolation on 48 kHz
     playback. frames() and write() always speak 24 kHz.
@@ -213,7 +216,8 @@ class LiveAudio:
         self._upsample_previous = 0
         self._streams = ExitStack()
         try:
-            if capture_rate == SAMPLE_RATE and playback_rate == SAMPLE_RATE:
+            duplex = capture_rate == SAMPLE_RATE and playback_rate == SAMPLE_RATE
+            if duplex and not config.separate_audio_streams():
                 self._input_stream = sounddevice.RawStream(
                     samplerate=SAMPLE_RATE, blocksize=FRAME_SAMPLES, channels=1,
                     dtype="int16", callback=self._callback,
