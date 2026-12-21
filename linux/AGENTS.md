@@ -29,7 +29,8 @@ pairing and control protocols, so the same app pairs either.
 
 | Module | Role |
 |---|---|
-| `cli.py` | `musegadget pair`, `run`, `send-user-msg`, `chat`, `voice-call`, `info`, `unpair`, `doctor` |
+| `cli.py` | `musegadget pair`, `run`, `send-user-msg`, `chat`, `voice-call`, `voice-note`, `info`, `unpair`, `doctor` |
+| `voice_note.py` | Push-to-talk voice notes: `NoteRecorder` (input stream only, bounded memory), the WAV, the limits |
 | `pair.py` | `pair()`: opens BLE setup, checks and saves the pairing, prints nothing |
 | `pairing.py` | Community pairing v5: P-256 ECDH, HKDF-SHA256, AES-256-GCM, `confirm_app` |
 | `ble_framing.py` | Chunked BLE framing (`0xFE`, index, total, payload) |
@@ -448,6 +449,20 @@ never has a command's parameters, output or error message.
   from it, or the service stopping hangs up with one SIGINT, so the command
   ends the call with Muse; one still there `VOICE_STOP_S` later is killed.
   `tests/test_local_voice.py` runs it against a stand-in command.
+- `voice-note --live` records the default microphone into memory with an
+  input stream only (`voice_note.NoteRecorder`, at most `--max-seconds`) and
+  sends one 24 kHz WAV with `LinkSession.send_voice()` when its standard
+  input says `send` (or an empty line); any other line, the end of input or
+  a stop signal sends nothing, and `--max-seconds` sends by itself. Recording
+  starts before the connection is up. `--events` carries only words, a
+  length and a message id. The local socket's `{"op": "voice_note"}`
+  (`Service._local_voice_note`) runs it with a pipe on its standard input:
+  the client's `{"action": "send"}` becomes `send`, anything else or its
+  going becomes `cancel`, and a note told to send finishes even if the
+  client goes (`VOICE_NOTE_FINISH_S`). Off unless
+  `MUSEGADGET_LOCAL_VOICE_NOTE=1`. A note and a call never hold the
+  microphone at once. `tests/test_voice_note_cli.py` and
+  `tests/test_local_voice_note.py` cover both.
 - Tests use self-authored tones/zeros and synthetic identities only. Never put
   real recordings, credentials, internal documents or captured events here.
   `test_streaming.py`, `test_voice_call.py` and `test_voice_cli.py` exercise real

@@ -31,6 +31,7 @@ import concurrent.futures
 import enum
 import json
 import logging
+import math
 import os
 import random
 import re
@@ -43,7 +44,7 @@ import time
 from dataclasses import dataclass, field
 
 from musegadget import (
-    __version__, config, device_guide, error_report, muse_api, reaper, server_hosts, tls,
+    __version__, config, device_guide, error_report, muse_api, reaper, server_hosts, tls, voice_note,
 )
 from musegadget.executor import Executor
 from musegadget.identity import Identity
@@ -82,6 +83,11 @@ _VOICE_OPTIONS = frozenset((
 _VOICE_EVENTS = frozenset(("listening", "wake_word", "connected", "ended", "stopped", "failed"))
 _VOICE_EVENT_FIELDS = ("reason", "listening", "error_type")
 _THREAD_ID_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.:-]{0,127}")
+# A local client's voice note (Service._local_voice_note): the events `voice-note --events` reports, and how long
+# its command has, once told to send or cancel, to connect, send and exit; then it is stopped like a call.
+VOICE_NOTE_FINISH_S = 120.0
+_VOICE_NOTE_EVENTS = frozenset(("recording", "connected", "sending", "sent", "too_short", "cancelled", "failed"))
+_VOICE_NOTE_EVENT_FIELDS = ("reason", "error_type")
 # A local client's Bluetooth setup (Service._local_pair): how long it may ask setup to stay open, the outcomes
 # `pair --events` reports, and how long the command has to close setup once asked.
 PAIR_MIN_TIMEOUT_S = 30
@@ -308,6 +314,93 @@ def voice_event(line: bytes) -> dict | None:
     return {"event": event["event"], **fields}
 
 
+def voice_note_arguments(request: dict, vm_id: str) -> list[str]:
+    """The ``voice-note`` arguments of a local ``voice_note`` request.
+
+    A request chooses the side chat, how long the note may last and how short it may be, and whether Muse answers
+    as to a wearable. It never chooses the VM: the note goes to ``vm_id``, the one the service is connected to.
+    Every value goes as ``--option=value``, so none is ever read as another option. Raises ValueError naming the
+    option that is wrong.
+    """
+    unknown = sorted(set(request) - {"op", "session_id", "max_seconds", "min_ms", "wearable"})
+    if unknown:
+        raise ValueError(f"voice_note has no option {unknown[0]!r}")
+    arguments = ["voice-note", "--live", "--events", f"--vm-id={vm_id}"]
+    session_id = request.get("session_id")
+    if session_id is not None:
+        if not (isinstance(session_id, str) and _SESSION_ID_RE.fullmatch(session_id)):
+            raise ValueError("session_id must be letters, digits and dashes")
+        arguments.append(f"--session-id={session_id}")
+    seconds = request.get("max_seconds")
+    if seconds is not None:
+        # Not NaN or infinity either: neither is within the range.
+        if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) \
+                or not voice_note.MIN_SECONDS <= seconds <= voice_note.MAX_SECONDS:
+            raise ValueError(f"max_seconds must be seconds from {voice_note.MIN_SECONDS:g} "
+                             f"to {voice_note.MAX_SECONDS:g}")
+        arguments.append(f"--max-seconds={seconds}")
+    min_ms = request.get("min_ms")
+    if min_ms is not None:
+        if isinstance(min_ms, bool) or not isinstance(min_ms, int) or not 0 <= min_ms <= voice_note.MAX_MIN_MS:
+            raise ValueError(f"min_ms must be a whole number from 0 to {voice_note.MAX_MIN_MS}")
+        arguments.append(f"--min-ms={min_ms}")
+    wearable = request.get("wearable", False)
+    if not isinstance(wearable, bool):
+        raise ValueError("wearable must be true or false")
+    if wearable:
+        arguments.append("--wearable")
+    return arguments
+
+
+def voice_note_event(line: bytes) -> dict | None:
+    """One line of ``voice-note --events`` as the event a local client gets, or None for any other line. Only the
+    fields the command defines go on: words, a length in seconds and a message id."""
+    try:
+        event = json.loads(line)
+    except ValueError:
+        return None
+    if not isinstance(event, dict) or not isinstance(event.get("event"), str) \
+            or event["event"] not in _VOICE_NOTE_EVENTS:
+        return None
+    fields = {name: event[name] for name in _VOICE_NOTE_EVENT_FIELDS if isinstance(event.get(name), str)}
+    seconds = event.get("seconds")
+    if not isinstance(seconds, bool) and isinstance(seconds, (int, float)) and math.isfinite(seconds) \
+            and seconds >= 0:
+        fields["seconds"] = seconds
+    message_id = event.get("message_id")
+    if isinstance(message_id, str) and voice_note.MESSAGE_ID_RE.fullmatch(message_id):
+        fields["message_id"] = message_id
+    return {"event": event["event"], **fields}
+
+
+def _voice_note_word(control: asyncio.Future) -> str:
+    """What a voice note's client asked for with its one further line: ``send`` for ``{"action": "send"}``,
+    ``cancel`` for anything else, a line too long or the connection's end."""
+    if control.cancelled() or control.exception() is not None:
+        return "cancel"
+    try:
+        request = json.loads(control.result())
+    except ValueError:
+        return "cancel"
+    return "send" if isinstance(request, dict) and request.get("action") == "send" else "cancel"
+
+
+def _tell_voice_note(process: subprocess.Popen, word: str) -> None:
+    """Pass ``send`` or ``cancel`` on to a voice note's command as its one control line, then close its standard
+    input, so a command that has not read it yet reads the line and then the end (cancel)."""
+    if process.stdin is None or process.stdin.closed:
+        return
+    try:
+        process.stdin.write(word.encode() + b"\n")
+        process.stdin.flush()
+    except (OSError, ValueError):   # the command has gone
+        pass
+    try:
+        process.stdin.close()
+    except OSError:
+        pass
+
+
 def pair_arguments(request: dict) -> list[str]:
     """The ``pair`` arguments of a local ``pair`` request.
 
@@ -405,6 +498,7 @@ class Service:
     # message they answer, so two waits on one chat would take each other's.
     _reply_waits: dict[str, tuple[asyncio.Lock, int]] = field(default_factory=dict, init=False, repr=False)
     _voice_call: bool = field(default=False, init=False, repr=False)   # a local client's voice call is running
+    _voice_note: bool = field(default=False, init=False, repr=False)   # a local client's voice note is under way
     _pairing: bool = field(default=False, init=False, repr=False)   # a local client holds Bluetooth setup open
 
     def __post_init__(self) -> None:
@@ -810,6 +904,12 @@ class Service:
         (``_local_voice_call``). Off unless ``MUSEGADGET_LOCAL_VOICE=1`` is
         in the service's environment.
 
+        ``{"op": "voice_note"}`` records a voice note from this device's
+        microphone until the client sends ``{"action": "send"}`` or cancels,
+        then sends it to the Muse the service is connected to
+        (``_local_voice_note``). Off unless ``MUSEGADGET_LOCAL_VOICE_NOTE=1``
+        is in the service's environment.
+
         ``{"op": "pairing"}`` gets ``{"ok": true, "paired": ..., ...}``:
         whether this device is paired, without anything of the pairing
         (``_local_pairing``). ``{"op": "pair"}`` opens Bluetooth setup, as
@@ -844,6 +944,9 @@ class Service:
                     return
                 if isinstance(request, dict) and request.get("op") == "voice_call":
                     await self._local_voice_call(request, reader, writer)
+                    return
+                if isinstance(request, dict) and request.get("op") == "voice_note":
+                    await self._local_voice_note(request, reader, writer)
                     return
                 if isinstance(request, dict) and request.get("op") == "pair":
                     await self._local_pair(request, reader, writer)
@@ -993,6 +1096,8 @@ class Service:
             arguments = voice_call_arguments(request, session.vm_id)
             if self._voice_call:
                 raise ConnectionError("a voice call is already running")
+            if self._voice_note:
+                raise ConnectionError("the microphone is in use")
             self._voice_call = mine = True
             command = _VoiceCommand(await asyncio.to_thread(self._start_voice_call, arguments))
             output = asyncio.StreamReader(limit=MAX_VOICE_EVENT)
@@ -1046,6 +1151,132 @@ class Service:
                     pipe.close()
                 if mine:
                     self._voice_call = mine = False
+
+    def _start_voice_note(self, arguments: list[str]) -> subprocess.Popen:
+        """Start ``musegadget voice-note`` as the service's own child, as ``_start_voice_call`` does a call, with a
+        pipe on its standard input for the client's send or cancel."""
+        return reaper.ReapingPopen([sys.executable, "-m", "musegadget", *arguments],
+                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+
+    async def _local_voice_note(self, request, reader, writer) -> None:
+        """Record one voice note for a local client and send it, or not, as the client says.
+
+        The client needs no credentials: the note is the ``voice-note``
+        command, run by the service with its own pairing. The request may
+        carry ``session_id``, ``max_seconds``, ``min_ms`` and ``wearable``,
+        with the command's meanings; anything else is refused
+        (``voice_note_arguments``).
+
+        The answer is an NDJSON stream: ``type: ready`` once the command has
+        started, ``type: voice_note_event`` (with ``event``, a ``voice-note
+        --events`` record) for each step, then ``type: ended`` (with
+        ``exit_code``, the command's) or ``type: error`` (with ``error``).
+        The client sends one more line: ``{"action": "send"}`` sends the
+        note, anything else cancels it, and so does closing the connection;
+        it then still gets the last events and ``ended``. Once told to send,
+        the command finishes the send even if the client goes. The service
+        stopping cancels the note. One microphone user at a time: no note
+        during a call, and no call during a note.
+        """
+        command = None
+        pipe = None
+        tasks = []
+        mine = False
+        client_gone = False
+
+        async def write(value):
+            writer.write(json.dumps(value).encode() + b"\n")
+            await asyncio.wait_for(writer.drain(), LOCAL_WRITE_TIMEOUT_S)
+
+        def release():
+            """Make room for the next microphone user, once this note's command is gone (or never started): before
+            the client reads how it ended."""
+            nonlocal mine
+            if mine and (command is None or command.process.returncode is not None):
+                self._voice_note = mine = False
+
+        try:
+            if not config.local_voice_note():
+                raise ValueError(f"voice notes from this socket are off; set {config.LOCAL_VOICE_NOTE_ENV}=1 "
+                                 "in the service's environment")
+            session = self._routable()
+            if session is None:
+                raise ConnectionError("not connected to the Muse")
+            arguments = voice_note_arguments(request, session.vm_id)
+            if self._voice_call or self._voice_note:
+                raise ConnectionError("the microphone is in use")
+            self._voice_note = mine = True
+            command = _VoiceCommand(await asyncio.to_thread(self._start_voice_note, arguments), VOICE_STOP_S)
+            output = asyncio.StreamReader(limit=MAX_VOICE_EVENT)
+            pipe, _ = await asyncio.get_running_loop().connect_read_pipe(
+                lambda: asyncio.StreamReaderProtocol(output), command.process.stdout)
+            await write({"type": "ready"})
+
+            async def forward():
+                nonlocal client_gone
+                while True:
+                    try:
+                        line = await output.readline()
+                    except ValueError:   # a line over the limit: not this command's events
+                        raise RuntimeError("voice-note output is not its events") from None
+                    if not line:
+                        return
+                    event = voice_note_event(line)
+                    if event is not None and not client_gone:
+                        try:
+                            await write({"type": "voice_note_event", "event": event})
+                        except (OSError, asyncio.TimeoutError):
+                            # The client went: a note it said to send still goes, so keep reading to the end.
+                            client_gone = True
+
+            events = asyncio.create_task(forward())
+            control = asyncio.create_task(reader.readline())
+            stopping = asyncio.create_task(self._stop.wait())
+            tasks = [events, control, stopping]
+            done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            if events not in done:
+                # The client's line (or its going) decides; a stopping service cancels.
+                _tell_voice_note(command.process, "cancel" if stopping in done else _voice_note_word(control))
+                if stopping not in done:
+                    done, _ = await asyncio.wait([events, stopping], timeout=VOICE_NOTE_FINISH_S,
+                                                 return_when=asyncio.FIRST_COMPLETED)
+            # Its output ended by itself: the note is over. Otherwise it is stopped: the service is stopping, the
+            # command took too long, or its output couldn't be read.
+            ended = events in done and events.exception() is None
+            exit_code = await command.end(hang_up=not ended)
+            await asyncio.wait_for(events, CLEANUP_S)   # the last events: the command has exited, so its output ends
+            release()
+            await write({"type": "ended", "exit_code": exit_code})
+        except Exception as exc:
+            error = str(exc) if isinstance(exc, (ValueError, ConnectionError)) else "voice note failed"
+            if not isinstance(exc, (ValueError, ConnectionError, OSError, asyncio.TimeoutError)):
+                log.warning("local voice note failed: %s", type(exc).__name__)
+            release()
+            try:
+                await write({"type": "error", "error": error})
+            except (OSError, asyncio.TimeoutError):
+                pass
+        finally:
+            writer.close()
+            for task in tasks:
+                task.cancel()
+                task.add_done_callback(_retrieve)
+            try:
+                if command is not None and command.process.returncode is None:
+                    # Never leave the microphone open with nobody holding it (also when this task is cancelled:
+                    # the service is ending). The end of its input is cancel; the signal makes sure.
+                    _tell_voice_note(command.process, "cancel")
+                    await command.end(hang_up=True)
+            finally:
+                if command is not None and command.process.stdin is not None:
+                    try:
+                        command.process.stdin.close()
+                    except OSError:
+                        pass
+                if pipe is not None:
+                    pipe.close()
+                if mine:
+                    self._voice_note = mine = False
 
     def _local_pairing(self) -> dict:
         """Whether this device is paired, for a local client that cannot read the pairing: ``paired`` (a pairing

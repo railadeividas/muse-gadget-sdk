@@ -437,6 +437,64 @@ its usual lines, for any program that runs the command itself:
 | `stopped` | the command was told to stop | |
 | `failed` | no call, or it broke | `reason`: `not_paired`, `wake_word_unavailable` or `error`; with `error`, `error_type` names the exception's class |
 
+### Voice notes from another program
+
+Push to talk where live calls are not offered: `voice-note` records the
+default microphone into memory (input only, no speaker) and sends the
+recording as one WAV voice note when told to. Muse transcribes it and answers
+in the chat. Recording starts at once and the connection comes up meanwhile.
+
+```sh
+sudo musegadget voice-note --vm-id YOUR_VM_ID --live
+```
+
+Press Enter (or type `send`) to send, type `cancel` (or close standard input,
+or press Ctrl-C) to send nothing. It sends by itself after `--max-seconds`
+(1 to 40, default 30), sends nothing under `--min-ms` (0 to 5000, default
+500), and takes `--session-id` (a side chat), `--wearable` (short plain
+answers) and `--events` (its steps as JSON lines).
+
+The service runs it for a program under another account. This is off by
+default, like calls: put `Environment=MUSEGADGET_LOCAL_VOICE_NOTE=1` in the
+service's drop-in (as above) and restart it.
+
+```json
+{"op": "voice_note", "session_id": "kiosk", "max_seconds": 30}
+```
+
+```json
+{"type": "ready"}
+{"type": "voice_note_event", "event": {"event": "recording"}}
+{"type": "voice_note_event", "event": {"event": "connected"}}
+```
+
+Then the client sends one more line, `{"action": "send"}`, and reads on:
+
+```json
+{"type": "voice_note_event", "event": {"event": "sending", "seconds": 4.2}}
+{"type": "voice_note_event", "event": {"event": "sent", "message_id": "..."}}
+{"type": "ended", "exit_code": 0}
+```
+
+- The request may set `session_id`, `max_seconds`, `min_ms` and `wearable`;
+  anything else is refused. The note goes to the service's own Muse.
+- Any other line, or closing the connection, cancels: nothing is sent. A
+  note told to send is sent even if the client then goes.
+- One microphone user at a time: a note during a voice call, or a call
+  during a note, gets `{"type": "error", "error": "the microphone is in use"}`.
+- `exit_code` is the command's: 0 when the note was sent, too short or
+  cancelled, 1 when it failed.
+
+| `event` | Means | Other fields |
+|---|---|---|
+| `recording` | the microphone is on | |
+| `connected` | the connection is up; it may come after `recording`, always before `sending` | |
+| `sending` | recording stopped; the note is on its way | `seconds`, its length |
+| `sent` | Muse acknowledged it | `message_id`, when Muse named one |
+| `too_short` | shorter than `min_ms`; not sent | |
+| `cancelled` | not sent | |
+| `failed` | not sent, or it broke | `reason`: `not_paired`, `no_microphone` or `error`; with `error`, `error_type` names the exception's class |
+
 ### Pairing from another program
 
 `pair` saves the pairing, so on an installed device it needs root. A program

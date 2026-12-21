@@ -210,12 +210,56 @@ def cmd_send_user_msg(args: argparse.Namespace) -> int:
     return 0
 
 
+async def _vm_session(ident, vm_id: str, app_id):
+    """A LinkSession for one voice call or voice note, not yet running, and the node id it goes as.
+
+    It goes to the leased VM whose session id is exactly ``vm_id``, with the saved pairing as it is now, does not
+    register the device (so the service's registration stays), and sends only while that pairing is the saved one.
+    """
+    import asyncio
+
+    from musegadget import muse_api, server_hosts
+    from musegadget.link_client import DeviceDescription, LinkSession
+
+    current_pairing = config.load_json(config.PAIRING_FILE)
+    if not current_pairing or not current_pairing.get("access_token"):
+        raise ConnectionError("paired device credentials are no longer available")
+    # This call's pairing names the id its tokens are for (a pair --force
+    # meanwhile may have replaced the one this command started with).
+    node_id = ident.paired_node_id(current_pairing)
+    if node_id is None:
+        raise ConnectionError(config.NO_NODE_ID)
+    # The whole lookup within its limit, not just each socket operation:
+    # wake word capture is queued for exactly the start's stage limits.
+    vms, status = await asyncio.wait_for(asyncio.to_thread(
+        muse_api.fetch_vms_with_status, current_pairing["access_token"],
+        muse_api.api_root(current_pairing.get("api_url_v2", "")),
+    ), muse_api.FETCH_TIMEOUT_S)
+    if status != 200:
+        raise ConnectionError("VM lookup failed; refresh the paired device credentials")
+    # By the id a session names it with (muse_api.vm_session_id(): its vm_id, else its URL's first label).
+    matches = [vm for vm in vms if muse_api.vm_session_id(vm) == vm_id]
+    if len(matches) != 1:
+        raise ValueError("--vm-id must exactly match one leased VM")
+    vm = matches[0]
+    owner = config.pairing_owner(current_pairing)
+    session = LinkSession(
+        noise_host=server_hosts.noise_host(current_pairing.get("noise_host")),
+        vm_id=muse_api.vm_session_id(vm), vm_auth_token=vm["vm_auth_token"], app_id=app_id,
+        register_device=False,
+        device=DeviceDescription(node_id, "Muse voice", __version__, {}),
+        run_command=lambda *unused: {"ok": False, "error": "unsupported command"},
+        # This call's audio goes only while its pairing is the saved one: an unpair or a new pairing meanwhile
+        # ends it, with nothing more sent to the old owner's Muse.
+        owner_guard=lambda: config.pairing_is(owner),
+    )
+    return session, node_id
+
+
 def cmd_voice_call(args: argparse.Namespace) -> int:
     import asyncio
     import signal
 
-    from musegadget import muse_api, server_hosts
-    from musegadget.link_client import DeviceDescription, LinkSession
     from musegadget.voice_audio import LiveAudio, WavAudio
     from musegadget.voice_call import TRANSPORT_READY_TIMEOUT_S, VoiceCall
     from musegadget.wakeword_input import WakeWordBacklogError
@@ -264,38 +308,7 @@ def cmd_voice_call(args: argparse.Namespace) -> int:
     logging.getLogger("websockets").setLevel(logging.WARNING)
 
     async def invoke(audio, source):
-        current_pairing = config.load_json(config.PAIRING_FILE)
-        if not current_pairing or not current_pairing.get("access_token"):
-            raise ConnectionError("paired device credentials are no longer available")
-        # This call's pairing names the id its tokens are for (a pair --force
-        # meanwhile may have replaced the one this command started with).
-        node_id = ident.paired_node_id(current_pairing)
-        if node_id is None:
-            raise ConnectionError(config.NO_NODE_ID)
-        # The whole lookup within its limit, not just each socket operation:
-        # wake word capture is queued for exactly the start's stage limits.
-        vms, status = await asyncio.wait_for(asyncio.to_thread(
-            muse_api.fetch_vms_with_status, current_pairing["access_token"],
-            muse_api.api_root(current_pairing.get("api_url_v2", "")),
-        ), muse_api.FETCH_TIMEOUT_S)
-        if status != 200:
-            raise ConnectionError("VM lookup failed; refresh the paired device credentials")
-        # By the id a session names it with (muse_api.vm_session_id(): its vm_id, else its URL's first label).
-        matches = [vm for vm in vms if muse_api.vm_session_id(vm) == args.vm_id]
-        if len(matches) != 1:
-            raise ValueError("--vm-id must exactly match one leased VM")
-        vm = matches[0]
-        owner = config.pairing_owner(current_pairing)
-        session = LinkSession(
-            noise_host=server_hosts.noise_host(current_pairing.get("noise_host")),
-            vm_id=muse_api.vm_session_id(vm), vm_auth_token=vm["vm_auth_token"], app_id=args.app_id,
-            register_device=False,
-            device=DeviceDescription(node_id, "Muse voice", __version__, {}),
-            run_command=lambda *unused: {"ok": False, "error": "unsupported command"},
-            # This call's audio goes only while its pairing is the saved one: an unpair or a new pairing meanwhile
-            # ends it, with nothing more sent to the old owner's Muse.
-            owner_guard=lambda: config.pairing_is(owner),
-        )
+        session, node_id = await _vm_session(ident, args.vm_id, args.app_id)
         stop = asyncio.Event()
         connection = asyncio.create_task(session.run(stop))
         try:
@@ -435,6 +448,203 @@ def cmd_voice_call(args: argparse.Namespace) -> int:
                 log.warning("could not close call video output")
             if calls:  # after closing, so the outputs' last drops are counted
                 print(_video_report(calls[-1].summary(), video), file=report)
+
+
+def _read_control(loop, decide) -> None:
+    """Read ``voice-note``'s one control line from standard input and pass its word to ``decide`` on ``loop``:
+    ``send`` (or an empty line, for a person at a terminal) is send, anything else and end of input are cancel.
+
+    A daemon thread, not the loop's executor: asyncio.run() waits for its executor's threads at exit, and this one
+    may still be blocked on a read nobody will answer."""
+    def read() -> None:
+        try:
+            line = sys.stdin.readline()
+            word = "send" if line and line.strip() in ("send", "") else "cancel"
+        except Exception:   # no standard input, or it is closed
+            word = "cancel"
+        try:
+            loop.call_soon_threadsafe(decide, word)
+        except RuntimeError:   # the loop has ended: the note was decided otherwise
+            pass
+
+    import threading
+
+    threading.Thread(target=read, name="voice-note-control", daemon=True).start()
+
+
+def cmd_voice_note(args: argparse.Namespace) -> int:
+    import asyncio
+    import signal
+
+    from musegadget import voice_note
+    from musegadget.link_client import acknowledgement
+    from musegadget.voice_call import TRANSPORT_READY_TIMEOUT_S
+
+    tls.client_context()
+    if not args.live:
+        print("voice-note records from the microphone; pass --live.", file=sys.stderr)
+        return 2
+
+    def tell(event, text=None, **fields):
+        """One step of the note: the line a person reads, or with --events its JSON record (flushed, since the
+        reader is a program on a pipe). The fields are words, numbers and ids this command chose, never text from
+        Muse or an error."""
+        if args.events:
+            print(json.dumps({"event": event, **fields}), flush=True)
+        elif text:
+            print(text)
+
+    pairing = config.load_json(config.PAIRING_FILE)
+    if not pairing or not pairing.get("access_token"):
+        print("Not paired; run `musegadget pair` first.", file=sys.stderr)
+        tell("failed", reason="not_paired")
+        return 1
+    ident = identity.load_or_create()
+    if ident.paired is None:
+        # Its tokens are another id's (identity.py): never used under this one.
+        print(f"{config.NO_NODE_ID} Run `musegadget pair --force` to pair again.", file=sys.stderr)
+        tell("failed", reason="not_paired")
+        return 1
+    # WebSocket debug logs include the Authorization header. Never enable them
+    # for a credentialed call, even when the CLI was invoked with -v.
+    logging.getLogger("websockets").setLevel(logging.WARNING)
+
+    sending = []   # set once the note is on its way: a stop signal then may or may not have been too late
+
+    async def run() -> str:
+        loop = asyncio.get_running_loop()
+        current = asyncio.current_task()
+        decided = loop.create_future()   # "send" or "cancel": the first word wins
+
+        def decide(word):
+            if not decided.done():
+                decided.set_result(word)
+
+        stop = asyncio.Event()
+        connection = None
+
+        async def connect():
+            nonlocal connection
+            session, _ = await _vm_session(ident, args.vm_id, None)
+            connection = asyncio.create_task(session.run(stop))
+            await session.wait_transport_ready(TRANSPORT_READY_TIMEOUT_S)
+            tell("connected")
+            return session
+
+        # Until the note is sent or not, a stop signal cancels it.
+        for signum in (signal.SIGINT, signal.SIGTERM):
+            loop.add_signal_handler(signum, decide, "cancel")
+        recorder = connecting = watch = None
+        try:
+            # Recording starts at once and the connection comes up meanwhile, so a person who speaks as soon as
+            # they press loses nothing to the connection's setup. Nothing goes to Muse before the note is sent.
+            recorder = voice_note.NoteRecorder(
+                args.max_seconds, on_full=lambda: loop.call_soon_threadsafe(decide, "send"))
+            tell("recording", "Recording. Press Enter to send it, or type cancel and press Enter.")
+            _read_control(loop, decide)
+            connecting = asyncio.create_task(connect())
+            watch = asyncio.create_task(recorder.watch())
+            while not decided.done():
+                waiting = [decided, watch] + ([] if connecting.done() else [connecting])
+                await asyncio.wait(waiting, return_when=asyncio.FIRST_COMPLETED)
+                for task in (connecting, watch):
+                    if task.done() and not task.cancelled() and task.exception() is not None:
+                        raise task.exception()   # no connection, or no microphone any more: nothing to send
+            pcm = recorder.stop()
+            recorder.close()
+            length = voice_note.seconds(pcm)
+            outcome = ("cancelled" if decided.result() == "cancel"
+                       else "too_short" if not pcm or length * 1000 < args.min_ms else "send")
+            if outcome != "send":
+                # Nothing to send: no connection either, and no `connected` after the outcome.
+                connecting.cancel()
+                await asyncio.gather(connecting, return_exceptions=True)
+                tell(outcome, "Voice note cancelled." if outcome == "cancelled" else "Voice note too short; not sent.")
+                return outcome
+            note = voice_note.wav(pcm)
+            # From here a stop signal stops the command: before the send, nothing went.
+            for signum in (signal.SIGINT, signal.SIGTERM):
+                loop.add_signal_handler(signum, current.cancel)
+            session = await connecting   # so `connected` always comes before `sending`
+            sending.append(True)
+            tell("sending", f"Sending {length:.1f} s.", seconds=round(length, 1))
+            response = acknowledgement(await session.send_voice(
+                note, args.session_id, device="mcu-wearable" if args.wearable else None))
+            message_id = response.get("message_id")
+            fields = ({"message_id": message_id}
+                      if isinstance(message_id, str) and voice_note.MESSAGE_ID_RE.fullmatch(message_id) else {})
+            tell("sent", "Sent to your Muse.", **fields)
+            return "sent"
+        finally:
+            for signum in (signal.SIGINT, signal.SIGTERM):
+                loop.remove_signal_handler(signum)
+            if recorder is not None:
+                recorder.close()
+            for task in (watch, connecting):
+                if task is not None and not task.done():
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+            stop.set()
+            if connection is not None:
+                try:
+                    await asyncio.wait_for(connection, 3)
+                except BaseException:
+                    connection.cancel()
+                    await asyncio.gather(connection, return_exceptions=True)
+
+    try:
+        asyncio.run(run())
+        return 0
+    except voice_note.NoMicrophone:
+        print("No usable microphone: the default one is missing or offers neither 24 kHz nor 48 kHz.",
+              file=sys.stderr)
+        tell("failed", reason="no_microphone")
+        return 1
+    except (KeyboardInterrupt, asyncio.CancelledError):
+        if not sending:   # nothing went
+            tell("cancelled", "Voice note cancelled.")
+            return 0
+        print("Voice note stopped while sending; it may or may not have reached your Muse.", file=sys.stderr)
+        tell("failed", reason="error", error_type="CancelledError")
+        return 1
+    except Exception as exc:
+        # Exception bodies from network/device libraries may echo credentials
+        # or user data. Keep CLI diagnostics limited to the failure class.
+        print(f"Voice note failed ({type(exc).__name__}).", file=sys.stderr)
+        tell("failed", reason="error", error_type=type(exc).__name__)
+        return 1
+
+
+def _note_seconds(value: str) -> float:
+    from musegadget.voice_note import MAX_SECONDS, MIN_SECONDS
+
+    try:
+        seconds = float(value)
+    except ValueError:
+        seconds = 0.0
+    if not MIN_SECONDS <= seconds <= MAX_SECONDS:   # NaN is outside too
+        raise argparse.ArgumentTypeError(f"must be seconds from {MIN_SECONDS:g} to {MAX_SECONDS:g}")
+    return seconds
+
+
+def _note_min_ms(value: str) -> int:
+    from musegadget.voice_note import MAX_MIN_MS
+
+    try:
+        ms = int(value)
+    except ValueError:
+        ms = -1
+    if not 0 <= ms <= MAX_MIN_MS:
+        raise argparse.ArgumentTypeError(f"must be a whole number of milliseconds from 0 to {MAX_MIN_MS}")
+    return ms
+
+
+def _session_id(value: str) -> str:
+    import re
+
+    if not re.fullmatch(r"[A-Za-z0-9-]{1,64}", value):
+        raise argparse.ArgumentTypeError("must be 1 to 64 letters, digits and dashes")
+    return value
 
 
 def _video_report(stats: dict, video) -> str:
@@ -607,6 +817,30 @@ def main(argv: list[str] | None = None) -> int:
                        help="make a video call and show Muse's video: auto (the default), mpv, ffplay, "
                             "or a command that reads raw H.264 on standard input")
     voice.set_defaults(func=cmd_voice_call)
+
+    from musegadget.voice_note import DEFAULT_MIN_MS, DEFAULT_SECONDS
+
+    note = sub.add_parser(
+        "voice-note", help="record a voice note and send it to your Muse (push to talk)",
+        description="Records until standard input says what to do: a line `send` (or an empty line) sends the "
+                    "note, `cancel`, any other line, the end of input or Ctrl-C sends nothing. Reaching "
+                    "--max-seconds sends it.")
+    note.add_argument("--vm-id", required=True, help="exact leased VM ID; does not change defaults")
+    note.add_argument("--live", action="store_true",
+                      help="record from the default microphone (requires [voice]); the only mode for now")
+    note.add_argument("--events", action="store_true",
+                      help="print the note's steps as JSON lines on standard output, for a program that runs "
+                           "this command")
+    note.add_argument("--session-id", type=_session_id,
+                      help="send to this side chat (a new id starts one) instead of the main chat")
+    note.add_argument("--max-seconds", type=_note_seconds, default=DEFAULT_SECONDS,
+                      help="stop recording and send after this many seconds, 1 to 40 (default: %(default)g)")
+    note.add_argument("--min-ms", type=_note_min_ms, default=DEFAULT_MIN_MS,
+                      help="send nothing if the note is shorter than this many milliseconds, 0 to 5000 "
+                           "(default: %(default)s)")
+    note.add_argument("--wearable", action="store_true",
+                      help="ask Muse for short plain sentences, as for a wearable")
+    note.set_defaults(func=cmd_voice_note)
 
     sub.add_parser("info", help="show device identity").set_defaults(func=cmd_info)
     sub.add_parser("unpair", help="forget the saved pairing").set_defaults(func=cmd_unpair)
