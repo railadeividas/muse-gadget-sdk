@@ -452,7 +452,9 @@ Press Enter (or type `send`) to send, type `cancel` (or close standard input,
 or press Ctrl-C) to send nothing. It sends by itself after `--max-seconds`
 (1 to 40, default 30), sends nothing under `--min-ms` (0 to 5000, default
 500), and takes `--session-id` (a side chat), `--wearable` (short plain
-answers) and `--events` (its steps as JSON lines).
+answers), `--message` (one line of text sent with the audio, at most 500
+characters, such as "The voice note is in Lithuanian.": Muse's transcription
+guesses the language otherwise) and `--events` (its steps as JSON lines).
 
 The service runs it for a program under another account. This is off by
 default, like calls: put `Environment=MUSEGADGET_LOCAL_VOICE_NOTE=1` in the
@@ -476,8 +478,8 @@ Then the client sends one more line, `{"action": "send"}`, and reads on:
 {"type": "ended", "exit_code": 0}
 ```
 
-- The request may set `session_id`, `max_seconds`, `min_ms` and `wearable`;
-  anything else is refused. The note goes to the service's own Muse.
+- The request may set `session_id`, `max_seconds`, `min_ms`, `wearable` and
+  `message`; anything else is refused. The note goes to the service's own Muse.
 - Any other line, or closing the connection, cancels: nothing is sent. A
   note told to send is sent even if the client then goes.
 - One microphone user at a time: a note during a voice call, or a call

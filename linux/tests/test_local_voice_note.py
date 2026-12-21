@@ -357,6 +357,11 @@ def test_arguments_carry_every_option_a_request_may_choose():
         "--max-seconds=1", "--min-ms=5000"]
     assert voice_note_arguments({"wearable": False, "session_id": None}, "vm-1") == [
         "voice-note", "--live", "--events", "--vm-id=vm-1"]
+    # A message is one value whatever it looks like; a blank one is left out.
+    assert voice_note_arguments({"message": "--wearable in Lithuanian"}, "vm-1")[-1] == \
+        "--message=--wearable in Lithuanian"
+    assert voice_note_arguments({"message": "  "}, "vm-1") == ["voice-note", "--live", "--events", "--vm-id=vm-1"]
+    assert voice_note_arguments({"message": "x" * 500}, "vm-1")[-1] == "--message=" + "x" * 500
     # A VM id is one value whatever it looks like.
     assert voice_note_arguments({}, "--wearable")[-1] == "--vm-id=--wearable"
 
@@ -384,6 +389,9 @@ def test_arguments_carry_every_option_a_request_may_choose():
     ({"min_ms": "500"}, "min_ms"),
     ({"wearable": 1}, "wearable must be true or false"),
     ({"wearable": "yes"}, "wearable must be true or false"),
+    ({"message": 7}, "message must be"),
+    ({"message": "x" * 501}, "message must be"),
+    ({"message": "two\nlines"}, "message must be"),
 ])
 def test_arguments_refuse(request_, error):
     with pytest.raises(ValueError, match=error):

@@ -569,7 +569,8 @@ def cmd_voice_note(args: argparse.Namespace) -> int:
             sending.append(True)
             tell("sending", f"Sending {length:.1f} s.", seconds=round(length, 1))
             response = acknowledgement(await session.send_voice(
-                note, args.session_id, device="mcu-wearable" if args.wearable else None))
+                note, args.session_id, message=args.message,
+                device="mcu-wearable" if args.wearable else None))
             message_id = response.get("message_id")
             fields = ({"message_id": message_id}
                       if isinstance(message_id, str) and voice_note.MESSAGE_ID_RE.fullmatch(message_id) else {})
@@ -637,6 +638,14 @@ def _note_min_ms(value: str) -> int:
     if not 0 <= ms <= MAX_MIN_MS:
         raise argparse.ArgumentTypeError(f"must be a whole number of milliseconds from 0 to {MAX_MIN_MS}")
     return ms
+
+
+def _note_message(value: str) -> str:
+    from musegadget.voice_note import MAX_MESSAGE_CHARS, one_line
+
+    if len(value) > MAX_MESSAGE_CHARS or not one_line(value):
+        raise argparse.ArgumentTypeError(f"must be one line of at most {MAX_MESSAGE_CHARS} characters")
+    return value
 
 
 def _session_id(value: str) -> str:
@@ -840,6 +849,9 @@ def main(argv: list[str] | None = None) -> int:
                            "(default: %(default)s)")
     note.add_argument("--wearable", action="store_true",
                       help="ask Muse for short plain sentences, as for a wearable")
+    note.add_argument("--message", type=_note_message, default="",
+                      help="text sent with the audio, such as the language it is spoken in (one line, at most 500 "
+                           "characters)")
     note.set_defaults(func=cmd_voice_note)
 
     sub.add_parser("info", help="show device identity").set_defaults(func=cmd_info)

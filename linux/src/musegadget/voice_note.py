@@ -31,6 +31,16 @@ import wave
 # Nothing of audio capture is imported here, only where a note records or is made (NoteRecorder, seconds(), wav()):
 # the service reads this module's limits, and the service never loads capture (test_wakeword_cli.py).
 
+# The most characters of text a note may carry next to its audio (``voice-note --message``): an instruction such as
+# the language it is spoken in, not a message of its own.
+MAX_MESSAGE_CHARS = 500
+
+
+def one_line(text: str) -> bool:
+    """Whether ``text`` has no control character (no line break, tab or NUL): what a note's message may hold."""
+    return not any(ord(char) < 0x20 or ord(char) == 0x7F for char in text)
+
+
 # How long a note may be. At 24 kHz, 16-bit mono, send_voice()'s 2 MiB (link_client.MAX_VOICE_BYTES) hold about
 # 43 s of WAV audio; 40 s leaves room for the header.
 MIN_SECONDS = 1.0

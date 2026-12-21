@@ -317,12 +317,12 @@ def voice_event(line: bytes) -> dict | None:
 def voice_note_arguments(request: dict, vm_id: str) -> list[str]:
     """The ``voice-note`` arguments of a local ``voice_note`` request.
 
-    A request chooses the side chat, how long the note may last and how short it may be, and whether Muse answers
-    as to a wearable. It never chooses the VM: the note goes to ``vm_id``, the one the service is connected to.
+    A request chooses the side chat, how long the note may last and how short it may be, whether Muse answers
+    as to a wearable, and a text that goes with the audio (``message``, such as the language it is spoken in). It never chooses the VM: the note goes to ``vm_id``, the one the service is connected to.
     Every value goes as ``--option=value``, so none is ever read as another option. Raises ValueError naming the
     option that is wrong.
     """
-    unknown = sorted(set(request) - {"op", "session_id", "max_seconds", "min_ms", "wearable"})
+    unknown = sorted(set(request) - {"op", "session_id", "max_seconds", "min_ms", "wearable", "message"})
     if unknown:
         raise ValueError(f"voice_note has no option {unknown[0]!r}")
     arguments = ["voice-note", "--live", "--events", f"--vm-id={vm_id}"]
@@ -349,6 +349,13 @@ def voice_note_arguments(request: dict, vm_id: str) -> list[str]:
         raise ValueError("wearable must be true or false")
     if wearable:
         arguments.append("--wearable")
+    message = request.get("message")
+    if message is not None:
+        if not isinstance(message, str) or len(message) > voice_note.MAX_MESSAGE_CHARS \
+                or not voice_note.one_line(message):
+            raise ValueError(f"message must be one line of at most {voice_note.MAX_MESSAGE_CHARS} characters")
+        if message.strip():
+            arguments.append(f"--message={message}")
     return arguments
 
 

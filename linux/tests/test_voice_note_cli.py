@@ -114,6 +114,7 @@ class Session:
     def __init__(self, **options):
         self.options = options
         self.sent = []
+        self.messages = []
         Session.made.append(self)
 
     async def run(self, stop):
@@ -124,6 +125,7 @@ class Session:
 
     async def send_voice(self, wav_bytes, session_id=None, *, message="", output_modality=None, device=None):
         self.sent.append((wav_bytes, session_id, device))
+        self.messages.append(message)
         return self.answer
 
 
@@ -186,6 +188,22 @@ def test_send_records_and_sends_one_wav(paired, monkeypatch, capsys):
 def test_an_empty_line_sends_too(paired, monkeypatch, capsys):
     status, _ = note(monkeypatch, "\n")
     assert status == 0 and events(capsys)[-1] == {"event": "sent", "message_id": "msg-1"}
+
+
+def test_a_message_goes_with_the_audio(paired, monkeypatch, capsys):
+    assert note(monkeypatch, "send\n", "--message=The voice note is in Lithuanian.")[0] == 0
+    assert Session.made[0].messages == ["The voice note is in Lithuanian."]
+
+
+def test_no_message_sends_the_audio_alone(paired, monkeypatch, capsys):
+    assert note(monkeypatch, "send\n")[0] == 0
+    assert Session.made[0].messages == [""]
+
+
+@pytest.mark.parametrize("message", ["x" * 501, "two\nlines"])
+def test_a_message_too_long_or_on_two_lines_is_refused(paired, monkeypatch, capsys, message):
+    with pytest.raises(SystemExit):
+        note(monkeypatch, "send\n", f"--message={message}")
 
 
 def test_wearable_asks_for_short_answers(paired, monkeypatch, capsys):
