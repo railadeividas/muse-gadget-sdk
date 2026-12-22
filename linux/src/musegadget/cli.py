@@ -472,6 +472,179 @@ def _read_control(loop, decide) -> None:
     threading.Thread(target=read, name="voice-note-control", daemon=True).start()
 
 
+def _read_stop(loop, stop) -> None:
+    """Call ``stop`` on ``loop`` once standard input has a line or ends: how ``voice-note --wake-word`` is told to
+    stop. A daemon thread, as in _read_control."""
+    def read() -> None:
+        try:
+            sys.stdin.readline()
+        except (OSError, ValueError):   # no standard input, or it is closed: that stops it too
+            log.debug("no standard input")
+        try:
+            loop.call_soon_threadsafe(stop)
+        except RuntimeError:   # the loop has ended
+            pass
+
+    import threading
+
+    threading.Thread(target=read, name="voice-note-stop", daemon=True).start()
+
+
+def _voice_note_hands_free(args: argparse.Namespace, ident, tell) -> int:
+    """``voice-note --wake-word``: listen for "Hey Muse", record what follows and send it as a voice note, then
+    listen again, until standard input has a line or ends, or SIGINT or SIGTERM (voice_note_wake.py). A note being
+    recorded or sent then is dropped. Each note has its own connection, opened only once there is a note to send,
+    so the VM can sleep in between."""
+    import asyncio
+    import signal
+
+    from musegadget import voice_note, voice_note_wake
+    from musegadget.link_client import acknowledgement
+    from musegadget.voice_call import TRANSPORT_READY_TIMEOUT_S
+    from musegadget.wakeword import WakeWordDetector, WakeWordUnavailableError
+
+    try:
+        detector = WakeWordDetector(sensitivity=args.wake_sensitivity or "default")
+    except WakeWordUnavailableError as exc:
+        print(f"Wake word unavailable: {exc}", file=sys.stderr)
+        tell("failed", reason="wake_word_unavailable")
+        return 1
+    hands = voice_note_wake.HandsFree(
+        detector,
+        speech_timeout_ms=voice_note.DEFAULT_SPEECH_TIMEOUT_MS if args.speech_timeout_ms is None
+        else args.speech_timeout_ms,
+        end_silence_ms=voice_note.DEFAULT_END_SILENCE_MS if args.end_silence_ms is None else args.end_silence_ms,
+        max_seconds=args.max_seconds)
+
+    async def send(note: bytes) -> dict:
+        session, _ = await _vm_session(ident, args.vm_id, None)
+        closing = asyncio.Event()
+        connection = asyncio.create_task(session.run(closing))
+        try:
+            await session.wait_transport_ready(TRANSPORT_READY_TIMEOUT_S)
+            return acknowledgement(await session.send_voice(
+                note, args.session_id, message=args.message,
+                device="mcu-wearable" if args.wearable else None))
+        finally:
+            closing.set()
+            await asyncio.wait({connection}, timeout=3)
+            connection.cancel()   # nothing, when it has ended
+            await asyncio.gather(connection, return_exceptions=True)
+
+    async def run() -> None:
+        loop = asyncio.get_running_loop()
+        stop = loop.create_future()
+
+        def halt() -> None:
+            if not stop.done():
+                stop.set_result(None)
+
+        for signum in (signal.SIGINT, signal.SIGTERM):
+            loop.add_signal_handler(signum, halt)
+        blocks: asyncio.Queue = asyncio.Queue()
+
+        def heard(pcm: bytes) -> None:   # the audio thread
+            try:
+                loop.call_soon_threadsafe(blocks.put_nowait, pcm)
+            except RuntimeError:   # the loop has ended
+                pass
+
+        microphone = watch = None
+        try:
+            _read_stop(loop, halt)
+            microphone = voice_note.open_microphone(heard)
+            watch = asyncio.create_task(_watch_microphone(microphone))
+            tell("listening", "Listening for \"Hey Muse\". Press Enter to stop.")
+            while True:
+                block = asyncio.create_task(blocks.get())
+                await asyncio.wait([block, stop, watch], return_when=asyncio.FIRST_COMPLETED)
+                if not block.done():
+                    block.cancel()
+                    await asyncio.gather(block, return_exceptions=True)
+                if stop.done():
+                    return
+                if watch.done():
+                    watch.result()   # the microphone stopped: raises
+                for event in hands.feed(block.result()):
+                    if event[0] == "wake_word":
+                        tell("wake_word", "Hey Muse heard; say what you want.")
+                    elif event[0] == "ignored":
+                        tell("ignored", "No speech followed; nothing sent.")
+                        tell("listening", "Listening for \"Hey Muse\".")
+                    elif event[0] == "recording":
+                        tell("recording", "Recording.")
+                    else:
+                        pcm = event[1]
+                        length = voice_note.seconds(pcm)
+                        if length * 1000 < args.min_ms:
+                            tell("too_short", "Voice note too short; not sent.")
+                        else:
+                            tell("sending", f"Sending {length:.1f} s.", seconds=round(length, 1))
+                            sending = asyncio.create_task(send(voice_note.wav(pcm)))
+                            await asyncio.wait([sending, stop], return_when=asyncio.FIRST_COMPLETED)
+                            if not sending.done():
+                                sending.cancel()
+                                await asyncio.gather(sending, return_exceptions=True)
+                                return
+                            failure = sending.exception()
+                            if failure is not None:
+                                # The failure class only: exception bodies may echo credentials or user data.
+                                print(f"Voice note failed ({type(failure).__name__}).", file=sys.stderr)
+                                tell("failed", reason="error", error_type=type(failure).__name__)
+                            else:
+                                message_id = sending.result().get("message_id")
+                                fields = ({"message_id": message_id} if isinstance(message_id, str)
+                                          and voice_note.MESSAGE_ID_RE.fullmatch(message_id) else {})
+                                tell("sent", "Sent to your Muse.", **fields)
+                        if stop.done():
+                            return
+                        # What was heard while the note went is not listened to: listen again from now.
+                        while not blocks.empty():
+                            blocks.get_nowait()
+                        hands.reset()
+                        tell("listening", "Listening for \"Hey Muse\".")
+        finally:
+            for signum in (signal.SIGINT, signal.SIGTERM):
+                loop.remove_signal_handler(signum)
+            if watch is not None and not watch.done():
+                watch.cancel()
+                await asyncio.gather(watch, return_exceptions=True)
+            if microphone is not None:
+                try:
+                    microphone.abort()
+                finally:
+                    microphone.close()
+
+    try:
+        asyncio.run(run())
+        return 0
+    except voice_note.NoMicrophone:
+        print("No usable microphone: the default one is missing or offers neither 24 kHz nor 48 kHz.",
+              file=sys.stderr)
+        tell("failed", reason="no_microphone")
+        return 1
+    except KeyboardInterrupt:
+        return 0
+    except (OSError, RuntimeError, ValueError) as exc:   # the microphone stopped, say
+        print(f"Hands-free voice notes failed ({type(exc).__name__}).", file=sys.stderr)
+        tell("failed", reason="error", error_type=type(exc).__name__)
+        return 1
+    finally:
+        hands.close()
+        detector.close()
+
+
+async def _watch_microphone(stream) -> None:
+    """Raise OSError once ``stream`` stops (the microphone unplugged, say); never returns otherwise."""
+    import asyncio
+
+    from musegadget.voice_note import DEVICE_POLL_S
+
+    while stream.active:
+        await asyncio.sleep(DEVICE_POLL_S)
+    raise OSError("audio device stopped")
+
+
 def cmd_voice_note(args: argparse.Namespace) -> int:
     import asyncio
     import signal
@@ -484,6 +657,12 @@ def cmd_voice_note(args: argparse.Namespace) -> int:
     if not args.live:
         print("voice-note records from the microphone; pass --live.", file=sys.stderr)
         return 2
+    wake_options = (args.wake_sensitivity, args.speech_timeout_ms, args.end_silence_ms)
+    if not args.wake_word and any(option is not None for option in wake_options):
+        print("Wake-word options require --wake-word.", file=sys.stderr)
+        return 2
+    if args.max_seconds is None:
+        args.max_seconds = voice_note.DEFAULT_WAKE_SECONDS if args.wake_word else voice_note.DEFAULT_SECONDS
 
     def tell(event, text=None, **fields):
         """One step of the note: the line a person reads, or with --events its JSON record (flushed, since the
@@ -508,6 +687,8 @@ def cmd_voice_note(args: argparse.Namespace) -> int:
     # WebSocket debug logs include the Authorization header. Never enable them
     # for a credentialed call, even when the CLI was invoked with -v.
     logging.getLogger("websockets").setLevel(logging.WARNING)
+    if args.wake_word:
+        return _voice_note_hands_free(args, ident, tell)
 
     sending = []   # set once the note is on its way: a stop signal then may or may not have been too late
 
@@ -638,6 +819,18 @@ def _note_min_ms(value: str) -> int:
     if not 0 <= ms <= MAX_MIN_MS:
         raise argparse.ArgumentTypeError(f"must be a whole number of milliseconds from 0 to {MAX_MIN_MS}")
     return ms
+
+
+def _ms_between(low: int, high: int):
+    def parse(value: str) -> int:
+        try:
+            ms = int(value)
+        except ValueError:
+            ms = low - 1
+        if not low <= ms <= high:
+            raise argparse.ArgumentTypeError(f"must be a whole number of milliseconds from {low} to {high}")
+        return ms
+    return parse
 
 
 def _note_message(value: str) -> str:
@@ -827,6 +1020,7 @@ def main(argv: list[str] | None = None) -> int:
                             "or a command that reads raw H.264 on standard input")
     voice.set_defaults(func=cmd_voice_call)
 
+    from musegadget import voice_note as notes
     from musegadget.voice_note import DEFAULT_MIN_MS, DEFAULT_SECONDS
 
     note = sub.add_parser(
@@ -842,8 +1036,10 @@ def main(argv: list[str] | None = None) -> int:
                            "this command")
     note.add_argument("--session-id", type=_session_id,
                       help="send to this side chat (a new id starts one) instead of the main chat")
-    note.add_argument("--max-seconds", type=_note_seconds, default=DEFAULT_SECONDS,
-                      help="stop recording and send after this many seconds, 1 to 40 (default: %(default)g)")
+    note.add_argument("--max-seconds", type=_note_seconds,
+                      help=f"stop recording and send after this many seconds, 1 to 40 (default: {DEFAULT_SECONDS:g}; "
+                           "with --wake-word, the speech after the pre-roll, default "
+                           f"{notes.DEFAULT_WAKE_SECONDS:g})")
     note.add_argument("--min-ms", type=_note_min_ms, default=DEFAULT_MIN_MS,
                       help="send nothing if the note is shorter than this many milliseconds, 0 to 5000 "
                            "(default: %(default)s)")
@@ -852,6 +1048,19 @@ def main(argv: list[str] | None = None) -> int:
     note.add_argument("--message", type=_note_message, default="",
                       help="text sent with the audio, such as the language it is spoken in (one line, at most 500 "
                            "characters)")
+    note.add_argument("--wake-word", action="store_true",
+                      help="hands-free: listen for \"Hey Muse\", send what is said after it as a voice note, and "
+                           "listen again, until standard input has a line or ends (requires the wake-word library)")
+    note.add_argument("--wake-sensitivity", choices=notes.WAKE_SENSITIVITIES,
+                      help="with --wake-word: low (fewest false wakes), default or high")
+    note.add_argument("--speech-timeout-ms",
+                      type=_ms_between(notes.MIN_SPEECH_TIMEOUT_MS, notes.MAX_SPEECH_TIMEOUT_MS),
+                      help="with --wake-word: a wake that no speech follows within this many milliseconds sends "
+                           f"nothing, 100 to 10000 (default: {notes.DEFAULT_SPEECH_TIMEOUT_MS})")
+    note.add_argument("--end-silence-ms",
+                      type=_ms_between(notes.MIN_END_SILENCE_MS, notes.MAX_END_SILENCE_MS),
+                      help="with --wake-word: this many milliseconds without speech end the note, 100 to 5000 "
+                           f"(default: {notes.DEFAULT_END_SILENCE_MS})")
     note.set_defaults(func=cmd_voice_note)
 
     sub.add_parser("info", help="show device identity").set_defaults(func=cmd_info)

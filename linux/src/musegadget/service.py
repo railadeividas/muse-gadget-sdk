@@ -88,6 +88,11 @@ _THREAD_ID_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.:-]{0,127}")
 VOICE_NOTE_FINISH_S = 120.0
 _VOICE_NOTE_EVENTS = frozenset(("recording", "connected", "sending", "sent", "too_short", "cancelled", "failed"))
 _VOICE_NOTE_EVENT_FIELDS = ("reason", "error_type")
+# A local client's wake-word listener (Service._local_wake_word): the events `voice-note --wake-word --events`
+# reports. How it ended, when a voice note or call took the microphone from it: TAKEN_OVER.
+_WAKE_WORD_EVENTS = frozenset(("listening", "wake_word", "ignored", "recording", "sending", "sent", "too_short",
+                               "failed"))
+TAKEN_OVER = "taken_over"
 # A local client's Bluetooth setup (Service._local_pair): how long it may ask setup to stay open, the outcomes
 # `pair --events` reports, and how long the command has to close setup once asked.
 PAIR_MIN_TIMEOUT_S = 30
@@ -314,18 +319,58 @@ def voice_event(line: bytes) -> dict | None:
     return {"event": event["event"], **fields}
 
 
+_NOTE_OPTIONS = frozenset(("op", "session_id", "max_seconds", "min_ms", "wearable", "message"))
+_WAKE_WORD_OPTIONS = _NOTE_OPTIONS | {"sensitivity", "speech_timeout_ms", "end_silence_ms"}
+
+
 def voice_note_arguments(request: dict, vm_id: str) -> list[str]:
     """The ``voice-note`` arguments of a local ``voice_note`` request.
 
     A request chooses the side chat, how long the note may last and how short it may be, whether Muse answers
-    as to a wearable, and a text that goes with the audio (``message``, such as the language it is spoken in). It never chooses the VM: the note goes to ``vm_id``, the one the service is connected to.
+    as to a wearable, and a text that goes with the audio (``message``, such as the language it is spoken in).
+    It never chooses the VM: the note goes to ``vm_id``, the one the service is connected to.
     Every value goes as ``--option=value``, so none is ever read as another option. Raises ValueError naming the
     option that is wrong.
     """
-    unknown = sorted(set(request) - {"op", "session_id", "max_seconds", "min_ms", "wearable", "message"})
+    unknown = sorted(set(request) - _NOTE_OPTIONS)
     if unknown:
         raise ValueError(f"voice_note has no option {unknown[0]!r}")
-    arguments = ["voice-note", "--live", "--events", f"--vm-id={vm_id}"]
+    return _note_options(request, ["voice-note", "--live", "--events", f"--vm-id={vm_id}"])
+
+
+def wake_word_arguments(request: dict, vm_id: str) -> list[str]:
+    """The ``voice-note --wake-word`` arguments of a local ``wake_word`` request.
+
+    A request chooses what a voice note's request does (``voice_note_arguments``; ``max_seconds`` here limits the
+    speech after the wake), and the detector's ``sensitivity`` (low, default or high), how long speech may take to
+    start after the wake (``speech_timeout_ms``) and how much silence ends a note (``end_silence_ms``). Never the VM
+    or a wake-word model. Raises ValueError naming the option that is wrong.
+    """
+    unknown = sorted(set(request) - _WAKE_WORD_OPTIONS)
+    if unknown:
+        raise ValueError(f"wake_word has no option {unknown[0]!r}")
+    arguments = _note_options(request, ["voice-note", "--live", "--events", "--wake-word", f"--vm-id={vm_id}"])
+    sensitivity = request.get("sensitivity")
+    if sensitivity is not None:
+        if not isinstance(sensitivity, str) or sensitivity not in voice_note.WAKE_SENSITIVITIES:
+            raise ValueError("sensitivity must be low, default or high")
+        arguments.append(f"--wake-sensitivity={sensitivity}")
+    for name, low, high, option in (
+        ("speech_timeout_ms", voice_note.MIN_SPEECH_TIMEOUT_MS, voice_note.MAX_SPEECH_TIMEOUT_MS,
+         "--speech-timeout-ms"),
+        ("end_silence_ms", voice_note.MIN_END_SILENCE_MS, voice_note.MAX_END_SILENCE_MS, "--end-silence-ms"),
+    ):
+        value = request.get(name)
+        if value is not None:
+            if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
+                raise ValueError(f"{name} must be a whole number from {low} to {high}")
+            arguments.append(f"{option}={value}")
+    return arguments
+
+
+def _note_options(request: dict, arguments: list[str]) -> list[str]:
+    """``arguments`` with the options a voice note's request chose (session_id, max_seconds, min_ms, wearable,
+    message)."""
     session_id = request.get("session_id")
     if session_id is not None:
         if not (isinstance(session_id, str) and _SESSION_ID_RE.fullmatch(session_id)):
@@ -362,12 +407,21 @@ def voice_note_arguments(request: dict, vm_id: str) -> list[str]:
 def voice_note_event(line: bytes) -> dict | None:
     """One line of ``voice-note --events`` as the event a local client gets, or None for any other line. Only the
     fields the command defines go on: words, a length in seconds and a message id."""
+    return _note_event(line, _VOICE_NOTE_EVENTS)
+
+
+def wake_word_event(line: bytes) -> dict | None:
+    """One line of ``voice-note --wake-word --events`` as the event a local client gets, or None for any other
+    line, with the same fields as ``voice_note_event``."""
+    return _note_event(line, _WAKE_WORD_EVENTS)
+
+
+def _note_event(line: bytes, events: frozenset) -> dict | None:
     try:
         event = json.loads(line)
     except ValueError:
         return None
-    if not isinstance(event, dict) or not isinstance(event.get("event"), str) \
-            or event["event"] not in _VOICE_NOTE_EVENTS:
+    if not isinstance(event, dict) or not isinstance(event.get("event"), str) or event["event"] not in events:
         return None
     fields = {name: event[name] for name in _VOICE_NOTE_EVENT_FIELDS if isinstance(event.get(name), str)}
     seconds = event.get("seconds")
@@ -506,6 +560,11 @@ class Service:
     _reply_waits: dict[str, tuple[asyncio.Lock, int]] = field(default_factory=dict, init=False, repr=False)
     _voice_call: bool = field(default=False, init=False, repr=False)   # a local client's voice call is running
     _voice_note: bool = field(default=False, init=False, repr=False)   # a local client's voice note is under way
+    # A local client's wake-word listener holds the microphone: set its takeover event to make it let go, and wait
+    # for its released event (Service._take_from_wake_word).
+    _wake_word: bool = field(default=False, init=False, repr=False)
+    _wake_takeover: asyncio.Event | None = field(default=None, init=False, repr=False)
+    _wake_released: asyncio.Event | None = field(default=None, init=False, repr=False)
     _pairing: bool = field(default=False, init=False, repr=False)   # a local client holds Bluetooth setup open
     _vm_asleep: bool = field(default=False, init=False, repr=False)   # the last session found the VM unreachable
     _wake_refused: bool = field(default=False, init=False, repr=False)   # the API refused this device's last wake
@@ -923,6 +982,12 @@ class Service:
         (``_local_voice_note``). Off unless ``MUSEGADGET_LOCAL_VOICE_NOTE=1``
         is in the service's environment.
 
+        ``{"op": "wake_word"}`` listens for "Hey Muse" on this device's
+        microphone and sends what follows each wake as a voice note, for as
+        long as the client stays connected (``_local_wake_word``). A voice
+        note or call takes the microphone from it. Off unless
+        ``MUSEGADGET_LOCAL_WAKE_WORD=1`` is in the service's environment.
+
         ``{"op": "pairing"}`` gets ``{"ok": true, "paired": ..., ...}``:
         whether this device is paired, without anything of the pairing
         (``_local_pairing``). ``{"op": "pair"}`` opens Bluetooth setup, as
@@ -960,6 +1025,9 @@ class Service:
                     return
                 if isinstance(request, dict) and request.get("op") == "voice_note":
                     await self._local_voice_note(request, reader, writer)
+                    return
+                if isinstance(request, dict) and request.get("op") == "wake_word":
+                    await self._local_wake_word(request, reader, writer)
                     return
                 if isinstance(request, dict) and request.get("op") == "pair":
                     await self._local_pair(request, reader, writer)
@@ -1081,7 +1149,8 @@ class Service:
         (with ``exit_code``, the command's) or ``type: error`` (with
         ``error``). The client hangs up by closing the connection, or by
         sending anything more: it then still gets the call's last events
-        and ``ended``. One call at a time.
+        and ``ended``. One call at a time; a wake-word listener gives the
+        microphone up to it (``_take_from_wake_word``).
         """
         command = None
         pipe = None
@@ -1107,6 +1176,7 @@ class Service:
             if session is None:
                 raise ConnectionError("not connected to the Muse")
             arguments = voice_call_arguments(request, session.vm_id)
+            await self._take_from_wake_word()
             if self._voice_call:
                 raise ConnectionError("a voice call is already running")
             if self._voice_note:
@@ -1189,7 +1259,8 @@ class Service:
         it then still gets the last events and ``ended``. Once told to send,
         the command finishes the send even if the client goes. The service
         stopping cancels the note. One microphone user at a time: no note
-        during a call, and no call during a note.
+        during a call, and no call during a note; a wake-word listener gives
+        the microphone up to either (``_take_from_wake_word``).
         """
         command = None
         pipe = None
@@ -1216,6 +1287,7 @@ class Service:
             if session is None:
                 raise ConnectionError("not connected to the Muse")
             arguments = voice_note_arguments(request, session.vm_id)
+            await self._take_from_wake_word()
             if self._voice_call or self._voice_note:
                 raise ConnectionError("the microphone is in use")
             self._voice_note = mine = True
@@ -1290,6 +1362,147 @@ class Service:
                     pipe.close()
                 if mine:
                     self._voice_note = mine = False
+
+    async def _take_from_wake_word(self) -> None:
+        """Make a wake-word listener that holds the microphone let go of it, and wait until its command has exited
+        (bounded by its stop: VOICE_STOP_S, then it is killed). Its client gets ``ended`` with ``reason:
+        "taken_over"``. Nothing when no listener holds the microphone."""
+        if not self._wake_word or self._wake_takeover is None or self._wake_released is None:
+            return
+        released = self._wake_released
+        self._wake_takeover.set()
+        try:
+            await asyncio.wait_for(released.wait(), VOICE_STOP_S + 2 * CLEANUP_S)
+        except asyncio.TimeoutError:
+            raise ConnectionError("the microphone is in use") from None
+
+    def _start_wake_word(self, arguments: list[str]) -> subprocess.Popen:
+        """Start ``musegadget voice-note --wake-word`` as the service's own child, as ``_start_voice_note`` does a
+        note, with a pipe on its standard input: a line there stops it."""
+        return reaper.ReapingPopen([sys.executable, "-m", "musegadget", *arguments],
+                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+
+    async def _local_wake_word(self, request, reader, writer) -> None:
+        """Listen for "Hey Muse" for a local client, and send what follows each wake as a voice note.
+
+        The client needs no credentials: listening is the ``voice-note
+        --wake-word`` command, run by the service with its own pairing; each
+        note has its own connection, opened only to send it. The request may
+        carry a voice note's options and ``sensitivity``,
+        ``speech_timeout_ms`` and ``end_silence_ms``; anything else is
+        refused (``wake_word_arguments``).
+
+        The answer is an NDJSON stream: ``type: ready`` once the command has
+        started, ``type: wake_word_event`` (with ``event``, a ``voice-note
+        --wake-word --events`` record) for each step, then ``type: ended``
+        (with ``exit_code``, the command's, and ``reason: "taken_over"`` when
+        a voice note or call took the microphone) or ``type: error`` (with
+        ``error``). The client stops listening by closing the connection or
+        sending anything; a note being recorded or sent then is dropped. The
+        service stopping ends it too. It starts only while nothing else holds
+        the microphone, and gives it up to a voice note or call.
+        """
+        command = None
+        pipe = None
+        tasks = []
+        mine = False
+        takeover = asyncio.Event()
+        released = asyncio.Event()
+
+        async def write(value):
+            writer.write(json.dumps(value).encode() + b"\n")
+            await asyncio.wait_for(writer.drain(), LOCAL_WRITE_TIMEOUT_S)
+
+        def release():
+            """Let the next microphone user in, once this listener's command is gone (or never started)."""
+            nonlocal mine
+            if mine and (command is None or command.process.returncode is not None):
+                self._wake_word = mine = False
+                if self._wake_released is released:
+                    self._wake_takeover = self._wake_released = None
+                released.set()
+
+        try:
+            if not config.local_wake_word():
+                raise ValueError(f"wake word from this socket is off; set {config.LOCAL_WAKE_WORD_ENV}=1 "
+                                 "in the service's environment")
+            session = self._routable()
+            if session is None:
+                raise ConnectionError("not connected to the Muse")
+            arguments = wake_word_arguments(request, session.vm_id)
+            if self._voice_call or self._voice_note or self._wake_word:
+                raise ConnectionError("the microphone is in use")
+            self._wake_word = mine = True
+            self._wake_takeover, self._wake_released = takeover, released
+            command = _VoiceCommand(await asyncio.to_thread(self._start_wake_word, arguments), VOICE_STOP_S)
+            output = asyncio.StreamReader(limit=MAX_VOICE_EVENT)
+            pipe, _ = await asyncio.get_running_loop().connect_read_pipe(
+                lambda: asyncio.StreamReaderProtocol(output), command.process.stdout)
+            await write({"type": "ready"})
+
+            async def forward():
+                while True:
+                    try:
+                        line = await output.readline()
+                    except ValueError:   # a line over the limit: not this command's events
+                        raise RuntimeError("voice-note output is not its events") from None
+                    if not line:
+                        return
+                    event = wake_word_event(line)
+                    if event is not None:
+                        await write({"type": "wake_word_event", "event": event})
+
+            events = asyncio.create_task(forward())
+            control = asyncio.create_task(reader.readline())
+            stopping = asyncio.create_task(self._stop.wait())
+            taking = asyncio.create_task(takeover.wait())
+            tasks = [events, control, stopping, taking]
+            done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            # Its output ended by itself: listening is over (it failed). Anything else stops it: the client went or
+            # asked to, the service is stopping, a note or call takes the microphone, or the output couldn't be
+            # passed on.
+            ended = events in done and events.exception() is None
+            taken_over = taking in done and not ended
+            if not ended:
+                _tell_voice_note(command.process, "stop")
+            exit_code = await command.end(hang_up=not ended)
+            await asyncio.wait_for(events, CLEANUP_S)   # the last events: the command has exited, so its output ends
+            release()
+            await write({"type": "ended", "exit_code": exit_code, **({"reason": TAKEN_OVER} if taken_over else {})})
+        except (ValueError, ConnectionError, OSError, RuntimeError, asyncio.TimeoutError) as exc:
+            # RuntimeError: output that is not the command's events. Anything else is a bug: _handle_local answers it.
+            error = str(exc) if isinstance(exc, (ValueError, ConnectionError)) else "wake word failed"
+            if isinstance(exc, RuntimeError):
+                log.warning("local wake word failed: %s", type(exc).__name__)
+            release()
+            try:
+                await write({"type": "error", "error": error})
+            except (OSError, asyncio.TimeoutError):
+                pass
+        finally:
+            writer.close()
+            for task in tasks:
+                task.cancel()
+                task.add_done_callback(_retrieve)
+            try:
+                if command is not None and command.process.returncode is None:
+                    # Never leave the microphone open with nobody holding it (also when this task is cancelled:
+                    # the service is ending).
+                    _tell_voice_note(command.process, "stop")
+                    await command.end(hang_up=True)
+            finally:
+                if command is not None and command.process.stdin is not None:
+                    try:
+                        command.process.stdin.close()
+                    except OSError:
+                        pass
+                if pipe is not None:
+                    pipe.close()
+                if mine:
+                    self._wake_word = mine = False
+                    if self._wake_released is released:
+                        self._wake_takeover = self._wake_released = None
+                released.set()
 
     def _local_pairing(self) -> dict:
         """Whether this device is paired, for a local client that cannot read the pairing: ``paired`` (a pairing

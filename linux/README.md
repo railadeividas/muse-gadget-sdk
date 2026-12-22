@@ -484,6 +484,7 @@ Then the client sends one more line, `{"action": "send"}`, and reads on:
   note told to send is sent even if the client then goes.
 - One microphone user at a time: a note during a voice call, or a call
   during a note, gets `{"type": "error", "error": "the microphone is in use"}`.
+  A hands-free listener (below) gives the microphone up to either.
 - `exit_code` is the command's: 0 when the note was sent, too short or
   cancelled, 1 when it failed.
 
@@ -496,6 +497,76 @@ Then the client sends one more line, `{"action": "send"}`, and reads on:
 | `too_short` | shorter than `min_ms`; not sent | |
 | `cancelled` | not sent | |
 | `failed` | not sent, or it broke | `reason`: `not_paired`, `no_microphone` or `error`; with `error`, `error_type` names the exception's class |
+
+### Hands-free voice notes ("Hey Muse")
+
+`voice-note --wake-word` listens for "Hey Muse" and sends what is said after
+it as a voice note, then listens again: the ESP32 firmware's hands-free turn
+(`esp32/main/voice.c`) on the same detector (the wake-word library above, which
+it needs). It runs until standard input has a line or ends, or SIGINT or
+SIGTERM; a note being recorded or sent then is dropped.
+
+```sh
+sudo musegadget voice-note --vm-id YOUR_VM_ID --live --wake-word
+```
+
+- While it listens, only the detector hears the microphone and the last second
+  is kept. Nothing leaves the device.
+- A wake that no speech follows within `--speech-timeout-ms` (100 to 10000,
+  default 2500) sends nothing. Speech is the firmware's energy judgement: a
+  block's RMS at least 512 (about -36 dBFS).
+- The note starts with up to 1 s of the audio before that speech and ends after
+  `--end-silence-ms` without speech (100 to 5000, default 700), or once the
+  speech after that second reaches `--max-seconds` (1 to 40, default 15 here).
+  Under `--min-ms` it is not sent.
+- Each note opens its own connection, only once there is a note to send, so
+  the VM can sleep while the device listens.
+- `--wake-sensitivity` (low, default or high), `--session-id`, `--wearable`,
+  `--message` and `--events` as for a note. The wake-word options need
+  `--wake-word`.
+
+| `event` | Means | Other fields |
+|---|---|---|
+| `listening` | the microphone is on and the detector waits; at the start and after each turn | |
+| `wake_word` | "Hey Muse" heard; waiting for speech | |
+| `ignored` | no speech followed; nothing sent | |
+| `recording` | speech started | |
+| `sending` | the note is on its way | `seconds`, its length |
+| `sent` | Muse acknowledged it | `message_id`, when Muse named one |
+| `too_short` | shorter than `--min-ms`; not sent | |
+| `failed` | the note did not go (it listens again), or, with `reason` `not_paired`, `no_microphone` or `wake_word_unavailable`, it cannot listen and exits 1 | `reason`; with `error`, `error_type` |
+
+The service runs it for a program under another account. Off by default: put
+`Environment=MUSEGADGET_LOCAL_WAKE_WORD=1` in the service's drop-in and restart
+it.
+
+```json
+{"op": "wake_word", "session_id": "kiosk", "sensitivity": "default", "speech_timeout_ms": 2500, "end_silence_ms": 700}
+```
+
+```json
+{"type": "ready"}
+{"type": "wake_word_event", "event": {"event": "listening"}}
+{"type": "wake_word_event", "event": {"event": "wake_word"}}
+{"type": "wake_word_event", "event": {"event": "recording"}}
+{"type": "wake_word_event", "event": {"event": "sending", "seconds": 3.2}}
+{"type": "wake_word_event", "event": {"event": "sent", "message_id": "..."}}
+{"type": "wake_word_event", "event": {"event": "listening"}}
+```
+
+- The request may set a note's `session_id`, `max_seconds`, `min_ms`,
+  `wearable` and `message`, and `sensitivity`, `speech_timeout_ms` and
+  `end_silence_ms`; anything else is refused. Never a model or the VM.
+- The client stops it by closing the connection or sending any line. It gets
+  `{"type": "ended", "exit_code": N}` (or `{"type": "error", ...}`).
+- **A voice note or call takes the microphone.** A `voice_note` or
+  `voice_call` request while a listener holds it stops the listener (a note it
+  was recording or sending is dropped), waits for it to exit, and then starts
+  as usual. The listener's client gets
+  `{"type": "ended", "exit_code": N, "reason": "taken_over"}` and may ask
+  again once the note or call is over.
+- A `wake_word` request while a note, a call or another listener holds the
+  microphone gets `{"type": "error", "error": "the microphone is in use"}`.
 
 ### Pairing from another program
 

@@ -74,6 +74,9 @@ LOCAL_VOICE_ENV = "MUSEGADGET_LOCAL_VOICE"
 # "1": programs that can reach the service's socket may record a voice note through it (service.py, `voice_note`).
 # Off by default: a voice note opens the microphone, and the command account can reach the socket.
 LOCAL_VOICE_NOTE_ENV = "MUSEGADGET_LOCAL_VOICE_NOTE"
+# "1": programs that can reach the service's socket may have it listen for "Hey Muse" and send what follows as voice
+# notes (service.py, `wake_word`). Off by default: listening keeps the microphone open.
+LOCAL_WAKE_WORD_ENV = "MUSEGADGET_LOCAL_WAKE_WORD"
 # "1": programs that can reach the service's socket may open Bluetooth setup through it while the device is not
 # paired (service.py, `pair`). Off by default: setup lets whoever is near pair the device with their Muse.
 LOCAL_PAIR_ENV = "MUSEGADGET_LOCAL_PAIR"
@@ -103,6 +106,11 @@ def local_voice() -> bool:
 def local_voice_note() -> bool:
     """Whether the service records voice notes for its socket's clients (LOCAL_VOICE_NOTE_ENV)."""
     return os.environ.get(LOCAL_VOICE_NOTE_ENV) == "1"
+
+
+def local_wake_word() -> bool:
+    """Whether the service listens for "Hey Muse" for its socket's clients (LOCAL_WAKE_WORD_ENV)."""
+    return os.environ.get(LOCAL_WAKE_WORD_ENV) == "1"
 
 
 def separate_audio_streams() -> bool:
