@@ -71,6 +71,12 @@ CLEANUP_S = 2.0
 MAX_HELD_EVENTS = 64
 MAX_HELD_TEXT_BYTES = 64 * 1024
 _SESSION_ID_RE = re.compile(r"[A-Za-z0-9-]{1,64}")
+# A local client's chat history (Service._local_chat_history): the most events one request may ask for, and the
+# options it may carry.
+MAX_HISTORY_LIMIT = 100
+_HISTORY_OPTIONS = frozenset(("op", "session_id", "limit", "before_seq", "after_seq"))
+# The chat events a history page keeps: messages, not the steps of an answer.
+_HISTORY_EVENTS = frozenset(("message.user", "message.assistant"))
 # A local client's voice call (Service._local_voice_call). A call that was hung up, or whose output ended, has this
 # long to end the call with Muse and exit; then it is killed.
 VOICE_STOP_S = 5.0
@@ -970,6 +976,12 @@ class Service:
         name the user gave their Muse, read once per connection, or null
         until it is known.
 
+        ``{"op": "chat_history", "limit": N}`` gets ``{"ok": true, "events":
+        [...], "has_more": ...}``: the chat's last ``limit`` messages, oldest
+        first, each in the shape of a subscription's ``chat_event``
+        (``_local_chat_history``). ``session_id``, ``before_seq`` and
+        ``after_seq`` are optional.
+
         ``{"op": "voice_call"}`` starts a live voice call with the Muse the
         service is connected to, on this device's microphone and speaker,
         and holds it for as long as the client stays connected
@@ -1034,6 +1046,8 @@ class Service:
                     return
                 if isinstance(request, dict) and request.get("op") == "muse_name":
                     reply = self._local_muse_name()
+                elif isinstance(request, dict) and request.get("op") == "chat_history":
+                    reply = await self._local_chat_history(request)
                 elif isinstance(request, dict) and request.get("op") == "pairing":
                     reply = await asyncio.to_thread(self._local_pairing)
                 else:
@@ -1621,6 +1635,49 @@ class Service:
             return {"ok": False, "error": "not connected to the Muse"}
         return {"ok": True, "muse_name": session.muse_name}
 
+    async def _local_chat_history(self, request: dict) -> dict:
+        """One page of a chat's messages for a local client, from the Muse the service is connected to.
+
+        The request carries ``limit`` (1 to MAX_HISTORY_LIMIT) and may carry ``session_id`` (a side chat; without it
+        the main chat), ``before_seq`` and ``after_seq`` (``LinkSession.chat_history``). The answer keeps only user
+        and assistant messages, each shaped like a subscription's chat event (``type``, ``event``, ``seq``,
+        ``session_id``, ``message_id``, ``occurred_at_ms``, ``payload``), so a client reads both the same way.
+        """
+        unknown = sorted(set(request) - _HISTORY_OPTIONS)
+        if unknown:
+            return {"ok": False, "error": f"chat_history has no option {unknown[0]!r}"}
+        session_id = request.get("session_id")
+        if session_id is not None and not (isinstance(session_id, str) and _SESSION_ID_RE.fullmatch(session_id)):
+            return {"ok": False, "error": "session_id must be letters, digits and dashes"}
+        limit = request.get("limit")
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= MAX_HISTORY_LIMIT:
+            return {"ok": False, "error": f"limit must be a whole number from 1 to {MAX_HISTORY_LIMIT}"}
+        seqs = {}
+        for key in ("before_seq", "after_seq"):
+            value = request.get(key)
+            if value is None:
+                continue
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                return {"ok": False, "error": f"{key} must be a whole number, 0 or more"}
+            seqs[key] = value
+        if len(seqs) > 1:
+            return {"ok": False, "error": "give before_seq or after_seq, not both"}
+        session = self._routable()
+        if session is None:
+            return {"ok": False, "error": "not connected to the Muse"}
+        reply = await session.chat_history(session_id, limit=limit, **seqs)
+        status = reply.get("status")
+        response = reply.get("response")
+        result = response.get("result") if isinstance(response, dict) else None
+        if not reply.get("ok") or not isinstance(result, dict):
+            return {"ok": False, "status": status, "error": f"Muse refused the chat history: HTTP {status}"}
+        events = []
+        for entry in result.get("chat_events") or ():
+            event = _history_event(entry)
+            if event is not None:
+                events.append(event)
+        return {"ok": True, "events": events, "has_more": result.get("has_more") is True}
+
     async def _local_request(self, line: bytes) -> dict:
         request = json.loads(line)
         message = request.get("message") if isinstance(request, dict) else None
@@ -1954,3 +2011,22 @@ def run_service(identity: Identity, executor: Executor, sdk_token: str | None = 
     reaper.start_child_reaper()
     with error_report.watch_run(__version__):
         asyncio.run(main())
+
+
+def _history_event(entry) -> dict | None:
+    """A history entry as a subscription's chat event, or None when it is not a user or assistant message."""
+    if not isinstance(entry, dict) or entry.get("event_name") not in _HISTORY_EVENTS:
+        return None
+    payload = entry.get("payload")
+    if not isinstance(payload, dict):
+        return None
+    seq = payload.get("seq", payload.get("chat_event_seq"))
+    event = {"type": "event", "event": entry["event_name"], "payload": payload}
+    if isinstance(seq, int) and not isinstance(seq, bool):
+        event["seq"] = seq
+    for key, value in (("session_id", payload.get("session_id")),
+                       ("message_id", entry.get("message_id", payload.get("message_id"))),
+                       ("occurred_at_ms", entry.get("occurred_at_ms"))):
+        if value is not None:
+            event[key] = value
+    return event

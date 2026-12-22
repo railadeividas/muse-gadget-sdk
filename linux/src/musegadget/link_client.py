@@ -59,6 +59,8 @@ NOISE_PATH = "/v1/noise"
 CONTROL_PATH = "/api/gadget/control"
 CONTROL_SERVICE = "gadget"
 CHAT_PATH = "/chat/stream"
+# A chat's past events, newest page first unless after_seq is given.
+CHAT_HISTORY_PATH = "/chat/history"
 # The Gadget API's discovery call, which carries the Muse's name.
 GADGET_ME_PATH = "/api/gadget/me"
 APP_ID = "musegadget"
@@ -527,6 +529,24 @@ class LinkSession:
             headers=self._http_headers([Header("Content-Type", "application/json")]),
             timeout=REQUEST_TIMEOUT_S, finish_sends=True,
         )
+
+    async def chat_history(self, session_id: str | None = None, *, limit: int,
+                           before_seq: int | None = None, after_seq: int | None = None) -> dict:
+        """One page of a chat's past events, as the buffered reply of ``GET /chat/history``.
+
+        Without ``session_id`` it is the main chat; with one, only that side chat. The page is the newest ``limit``
+        events, oldest first; ``before_seq`` gives the page before that sequence number and ``after_seq`` the oldest
+        events after it. The reply's ``response`` holds ``result.chat_events`` and ``result.has_more``.
+        """
+        query = [("limit", str(limit))]
+        if session_id:
+            query.append(("session_id", session_id))
+        if before_seq is not None:
+            query.append(("before_seq", str(before_seq)))
+        if after_seq is not None:
+            query.append(("after_seq", str(after_seq)))
+        path = CHAT_HISTORY_PATH + "?" + "&".join(f"{key}={quote(value, safe='')}" for key, value in query)
+        return await self.request("GET", path, headers=self._http_headers())
 
     async def request(self, method: str, path: str, body: bytes = b"", *,
                       headers=None, timeout: float = REQUEST_TIMEOUT_S,

@@ -47,6 +47,13 @@ class FakeSession:
 
     def __init__(self) -> None:
         self.sent: list[str] = []
+        self.history_asks: list[tuple] = []
+        self.history_reply: dict = {"ok": True, "status": 200, "response": {"ok": True, "result": {
+            "chat_events": [], "has_more": False}}}
+
+    async def chat_history(self, session_id=None, *, limit, before_seq=None, after_seq=None) -> dict:
+        self.history_asks.append((session_id, limit, before_seq, after_seq))
+        return self.history_reply
 
     async def send_chat(self, message: str, session_id: str | None = None) -> dict:
         self.sent.append((message, session_id))
@@ -159,6 +166,66 @@ def test_local_clients_can_ask_for_the_muses_name():
         assert await ask(path, b'{"op": "muse_name"}\n') == {"ok": True, "muse_name": None}
         service._current.muse_name = "Juniper"
         assert await ask(path, b'{"op": "muse_name"}\n') == {"ok": True, "muse_name": "Juniper"}
+
+    run_with_socket(check)
+
+
+def _history_entry(name: str, seq: int, text: str, session_id: str = "s-1") -> dict:
+    return {"event_name": name, "message_id": f"m-{seq}", "occurred_at_ms": 1000 + seq, "display_text": text,
+            "payload": {"seq": seq, "session_id": session_id, "message_id": f"m-{seq}", "display_text": text,
+                        "role": name.split(".")[1]}}
+
+
+def test_local_clients_get_a_chats_messages_shaped_like_chat_events():
+    async def check(service, path):
+        request = {"op": "chat_history", "session_id": "s-1", "limit": 30}
+        assert await ask(path, json.dumps(request).encode() + b"\n") == {
+            "ok": False, "error": "not connected to the Muse"}
+        service._current = session = FakeSession()
+        session.history_reply["response"]["result"] = {"has_more": True, "chat_events": [
+            _history_entry("message.user", 7, "hello"),
+            {"event_name": "delta.presentation", "payload": {"seq": 8}},
+            _history_entry("message.assistant", 9, "hi there"),
+            "not an event",
+        ]}
+        reply = await ask(path, json.dumps(request).encode() + b"\n")
+        assert reply["ok"] and reply["has_more"] is True
+        assert [(e["type"], e["event"], e["seq"], e["message_id"], e["session_id"], e["occurred_at_ms"])
+                for e in reply["events"]] == [
+            ("event", "message.user", 7, "m-7", "s-1", 1007),
+            ("event", "message.assistant", 9, "m-9", "s-1", 1009),
+        ]
+        assert reply["events"][1]["payload"]["display_text"] == "hi there"
+        assert session.history_asks == [("s-1", 30, None, None)]
+        older = {"op": "chat_history", "limit": 5, "before_seq": 7}
+        assert (await ask(path, json.dumps(older).encode() + b"\n"))["ok"]
+        newer = {"op": "chat_history", "limit": 5, "after_seq": 9}
+        assert (await ask(path, json.dumps(newer).encode() + b"\n"))["ok"]
+        assert session.history_asks[1:] == [(None, 5, 7, None), (None, 5, None, 9)]
+
+    run_with_socket(check)
+
+
+def test_local_chat_history_requests_are_checked():
+    async def check(service, path):
+        service._current = session = FakeSession()
+        for bad, error in (
+            ({"limit": 0}, "limit must be"),
+            ({"limit": 101}, "limit must be"),
+            ({"limit": True}, "limit must be"),
+            ({}, "limit must be"),
+            ({"limit": 5, "session_id": "../x"}, "session_id must be"),
+            ({"limit": 5, "before_seq": -1}, "before_seq must be"),
+            ({"limit": 5, "after_seq": "3"}, "after_seq must be"),
+            ({"limit": 5, "before_seq": 3, "after_seq": 1}, "not both"),
+            ({"limit": 5, "wait": 3}, "no option 'wait'"),
+        ):
+            reply = await ask(path, json.dumps({"op": "chat_history", **bad}).encode() + b"\n")
+            assert not reply["ok"] and error in reply["error"], (bad, reply)
+        assert session.history_asks == []
+        session.history_reply = {"ok": False, "status": 403, "response": None}
+        reply = await ask(path, b'{"op": "chat_history", "limit": 5}\n')
+        assert reply == {"ok": False, "status": 403, "error": "Muse refused the chat history: HTTP 403"}
 
     run_with_socket(check)
 

@@ -1696,3 +1696,23 @@ def test_another_refused_upgrade_still_fails_the_session(monkeypatch):
 
         with pytest.raises(InvalidStatus):
             asyncio.run(scenario())
+
+
+def test_chat_history_asks_for_one_page_of_one_chat():
+    session, _ = make_session(lambda *unused: {}, [])
+    asks = []
+
+    async def request(method, path, body=b"", *, headers=None, **unused):
+        asks.append((method, path, {h.key for h in headers or ()}))
+        return {"ok": True, "status": 200, "response": {"ok": True, "result": {"chat_events": []}}}
+
+    session.request = request
+    asyncio.run(session.chat_history("s-1", limit=30))
+    asyncio.run(session.chat_history(None, limit=5, before_seq=7))
+    asyncio.run(session.chat_history("s 2", limit=5, after_seq=9))
+    assert [(method, path) for method, path, _ in asks] == [
+        ("GET", "/chat/history?limit=30&session_id=s-1"),
+        ("GET", "/chat/history?limit=5&before_seq=7"),
+        ("GET", "/chat/history?limit=5&session_id=s%202&after_seq=9"),
+    ]
+    assert all("x-app-id" in names for _, _, names in asks)

@@ -568,6 +568,33 @@ it.
 - A `wake_word` request while a note, a call or another listener holds the
   microphone gets `{"type": "error", "error": "the microphone is in use"}`.
 
+### Chat history from another program
+
+A program that shows a chat, such as a kiosk's screen after a restart, can ask
+the service for the chat's last messages instead of keeping its own copy. It
+needs no credentials:
+
+```json
+{"op": "chat_history", "session_id": "kiosk", "limit": 30}
+```
+
+```json
+{"ok": true, "events": [{"type": "event", "event": "message.user", "seq": 2784, "session_id": "kiosk", "message_id": "...", "occurred_at_ms": 1797899806741, "payload": {...}}], "has_more": true}
+```
+
+- `limit`: 1 to 100 messages. Without `session_id` it is the main chat; with
+  one, only that side chat.
+- `before_seq`: the page before that sequence number, for scrolling back.
+  `after_seq`: the oldest messages after it, for what a client missed while
+  it was disconnected. Give one of them at most. Sequence numbers count
+  across all of the Muse's chats, not per chat.
+- `events`: only user and assistant messages, oldest first, each in the
+  shape of a `subscribe_chat` record's `event`, so a client reads both the
+  same way. Muse's history also has the steps of an answer and file cards;
+  they are left out.
+- It is one buffered request to the Muse VM per ask. Ask once when the chat is
+  shown, not on a timer.
+
 ### Pairing from another program
 
 `pair` saves the pairing, so on an installed device it needs root. A program
